@@ -1,0 +1,20 @@
+Lumen 解释器（C 引擎，流明 1.0.0）
+====================================
+1) 双击 Lumen解释器.exe 直接进入交互式求值（REPL），窗口里会显示横幅和 > 提示符：
+       > 1 + 2        回车 -> 3
+       > total bind 10 回车 -> null      （等价的符号写法：total ⇐ 10）
+       > beam total * 3 回车 -> 30
+   多行块会自动续行（提示符变成 ... ）；:help 看命令与 ASCII 别名；:quit 退出。
+   Ctrl+Z 回车或 Ctrl+C 也可以退出。
+   也可以双击 启动REPL.bat（自动切 UTF-8、退出时停窗口）。
+2) 命令行：
+       Lumen解释器.exe run 文件.lum                运行程序并打印模块结果
+       Lumen解释器.exe run 文件.lum "请求JSON"      调用程序里的 handle(req)
+       Lumen解释器.exe test / ast 文件 / tokens 文件 / repl / batch 目录
+   管道/重定向时不会打印横幅和提示符，只有结果。
+3) 符号不好打时用 ASCII 别名：bind / gets / is（绑定）、mut / reassign（重绑）、
+   give / yield / ^（返回）、beam / show（打印）、when / if（分支）、each … of（遍历）、
+   def / define（函数）。
+4) 源码与编译：
+       解释器源码\C引擎源码\ 是 C 源码；
+       顶层 ..\编译.ps1（Windows）或 ..\编译.sh（Linux/macOS）重新编译。

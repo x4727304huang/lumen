@@ -1,0 +1,255 @@
+// LUMEN — forum program (SPEC §3.3). State lives ONLY in the host store.
+
+// --------------------------------------------------------------- helpers
+isStr ⇐ (x) { ⇒ kind(x) == "string"; };
+isRec ⇐ (x) { ⇒ kind(x) == "record"; };
+isList ⇐ (x) { ⇒ kind(x) == "list"; };
+isNum ⇐ (x) { k ⇐ kind(x); ⇒ k == "int" or k == "float"; };
+
+bad ⇐ (code) { ⇒ @{ status: 400, body: @{ error: code } }; };
+notFound ⇐ () { ⇒ @{ status: 404, body: @{ error: "not-found" } }; };
+unknown ⇐ () { ⇒ @{ status: 404, body: @{ error: "unknown-action" } }; };
+ok ⇐ (body) { ⇒ @{ status: 200, body: body }; };
+
+blank ⇐ (s) {
+  when (not isStr(s)) { ⇒ ✓; }
+  ⇒ len(split(s, " ")) == 1 and len(s) == 0;
+};
+
+trim ⇐ (s) {
+  out ⇐ s;
+  repeat (len(out) > 0 and slice(out, 0, 1) == " ") { out ⇚ slice(out, 1, len(out)); }
+  repeat (len(out) > 0 and slice(out, len(out) - 1, len(out)) == " ") {
+    out ⇚ slice(out, 0, len(out) - 1);
+  }
+  ⇒ out;
+};
+
+trimmed ⇐ (s) {
+  when (not isStr(s)) { ⇒ ""; }
+  t ⇐ lower(upper(s));
+  ⇒ trim(s);
+};
+
+nonEmpty ⇐ (s) { ⇒ isStr(s) and len(trim(s)) > 0; };
+
+idOf ⇐ (v) {
+  when (isNum(v)) {
+    when (v == norm(v)) { ⇒ norm(v); }
+  }
+  when (isStr(v)) {
+    n ⇐ norm(v);
+    when (isNum(n)) {
+      when (n == norm(n)) { ⇒ norm(n); }
+    }
+  }
+  ⇒ ␀;
+};
+
+now ⇐ (p) {
+  when (isStr(p.now)) { ⇒ p.now; }
+  ⇒ `clock.now`();
+};
+
+// --------------------------------------------------------------- store io
+posts ⇐ () { ⇒ `store.list`("posts"); };
+
+findPost ⇐ (id) { ⇒ `store.get`("posts", id); };
+
+savePost ⇐ (post) { ⇒ `store.put`("posts", post); };
+
+sortDesc ⇐ (list) {
+  out ⇐ [];
+  rest ⇐ list;
+  repeat (len(rest) > 0) {
+    // pick the record with the greatest id
+    best ⇐ 0;
+    i ⇐ 0;
+    repeat (i < len(rest)) {
+      when (rest[i].id > rest[best].id) { best ⇚ i; }
+      i ⇚ i + 1;
+    }
+    out ⇚ push(out, rest[best]);
+    rest ⇚ slice(rest, 0, best) + slice(rest, best + 1, len(rest));
+  }
+  ⇒ out;
+};
+
+nextId ⇐ () {
+  mx ⇐ 0;
+  each p of posts() {
+    when (p.id > mx) { mx ⇚ p.id; }
+  }
+  ⇒ mx + 1;
+};
+
+// --------------------------------------------------------------- actions
+actReset ⇐ (p) {
+  `store.clear`("posts");
+  ⇒ ok(@{ cleared: ✓, count: `store.count`("posts") });
+};
+
+actSeed ⇐ (p) {
+  n ⇐ `store.count`("posts");
+  when (n > 0) { ⇒ ok(@{ seeded: 0, count: n }); }
+  base ⇐ @{
+    score: 0,
+    replies: []
+  };
+  p1 ⇐ base;
+  p1 ⇚ setfield(p1, "id", 1);
+  p1 ⇚ setfield(p1, "author", "ada");
+  p1 ⇚ setfield(p1, "title", "Welcome");
+  p1 ⇚ setfield(p1, "body", "hello world");
+  p1 ⇚ setfield(p1, "created", "2024-01-01T00:00:00.000Z");
+  p2 ⇐ setfield(base, "id", 2);
+  p2 ⇚ setfield(p2, "author", "linus");
+  p2 ⇚ setfield(p2, "title", "Second post");
+  p2 ⇚ setfield(p2, "body", "another day");
+  p2 ⇚ setfield(p2, "created", "2024-01-02T00:00:00.000Z");
+  p3 ⇐ setfield(base, "id", 3);
+  p3 ⇚ setfield(p3, "author", "grace");
+  p3 ⇚ setfield(p3, "title", "Numbers");
+  p3 ⇚ setfield(p3, "body", "one two three");
+  p3 ⇚ setfield(p3, "created", "2024-01-03T00:00:00.000Z");
+  savePost(p1);
+  savePost(p2);
+  savePost(p3);
+  ⇒ ok(@{ seeded: 3, count: `store.count`("posts") });
+};
+
+actList ⇐ (p) {
+  all ⇐ posts();
+  ⇒ ok(@{ posts: sortDesc(all), count: len(all) });
+};
+
+actCreate ⇐ (p) {
+  missing ⇐ [];
+  when (not nonEmpty(p.author)) { missing ⇚ push(missing, "author"); }
+  when (not nonEmpty(p.title)) { missing ⇚ push(missing, "title"); }
+  when (not nonEmpty(p.body)) { missing ⇚ push(missing, "body"); }
+  when (len(missing) > 0) { ⇒ @{ status: 400, body: @{ error: "missing-field", fields: missing } }; }
+  post ⇐ @{
+    id: nextId(),
+    author: p.author,
+    title: p.title,
+    body: p.body,
+    score: 0,
+    created: now(p),
+    replies: []
+  };
+  savePost(post);
+  ⇒ ok(@{ post: post });
+};
+
+actGet ⇐ (p) {
+  id ⇐ idOf(p.id);
+  when (id == ␀) { ⇒ bad("bad-request"); }
+  post ⇐ findPost(id);
+  when (not isRec(post)) { ⇒ notFound(); }
+  ⇒ ok(@{ post: post });
+};
+
+actReply ⇐ (p) {
+  id ⇐ idOf(p.id);
+  when (id == ␀) { ⇒ bad("bad-request"); }
+  post ⇐ findPost(id);
+  when (not isRec(post)) { ⇒ notFound(); }
+  when (not nonEmpty(p.author)) { ⇒ bad("missing-field"); }
+  when (not nonEmpty(p.body)) { ⇒ bad("missing-field"); }
+  replies ⇐ post.replies;
+  when (not isList(replies)) { replies ⇚ []; }
+  reply ⇐ @{
+    id: len(replies) + 1,
+    author: p.author,
+    body: p.body,
+    created: now(p)
+  };
+  updated ⇐ setfield(post, "replies", push(replies, reply));
+  savePost(updated);
+  ⇒ ok(@{ post: updated });
+};
+
+actVote ⇐ (p) {
+  id ⇐ idOf(p.id);
+  when (id == ␀) { ⇒ bad("bad-request"); }
+  d ⇐ idOf(p.delta);
+  when (d == ␀) { ⇒ bad("bad-delta"); }
+  when (d != 1 and d != -1) { ⇒ bad("bad-delta"); }
+  post ⇐ findPost(id);
+  when (not isRec(post)) { ⇒ notFound(); }
+  score ⇐ post.score + d;
+  when (score > 1000) { score ⇚ 1000; }
+  when (score < -10) { score ⇚ -10; }
+  updated ⇐ setfield(post, "score", score);
+  savePost(updated);
+  ⇒ ok(@{ post: updated });
+};
+
+actDelete ⇐ (p) {
+  id ⇐ idOf(p.id);
+  when (id == ␀) { ⇒ bad("bad-request"); }
+  post ⇐ findPost(id);
+  when (not isRec(post)) { ⇒ notFound(); }
+  `store.remove`("posts", id);
+  ⇒ ok(@{ deleted: ✓, id: id });
+};
+
+matchQ ⇐ (post, q) {
+  needle ⇐ lower(q);
+  ⇒ contains(lower(text(post.title)), needle)
+    or contains(lower(text(post.body)), needle)
+    or contains(lower(text(post.author)), needle);
+};
+
+actSearch ⇐ (p) {
+  when (not nonEmpty(p.q)) { ⇒ bad("bad-request"); }
+  hits ⇐ [];
+  each post of posts() {
+    when (matchQ(post, p.q)) { hits ⇚ push(hits, post); }
+  }
+  ⇒ ok(@{ posts: sortDesc(hits), count: len(hits) });
+};
+
+actStats ⇐ (p) {
+  all ⇐ posts();
+  votes ⇐ 0;
+  replies ⇐ 0;
+  top ⇐ ␀;
+  each post of all {
+    votes ⇚ votes + post.score;
+    replies ⇚ replies + len(post.replies);
+    when (top == ␀) {
+      top ⇚ post;
+    } or (post.score > top.score) {
+      top ⇚ post;
+    } or (post.score == top.score and post.id < top.id) {
+      top ⇚ post;
+    }
+  }
+  ⇒ ok(@{ count: len(all), votes: votes, replies: replies, top: top });
+};
+
+// --------------------------------------------------------------- routing
+route ⇐ (action, p) {
+  when (action == "forum.reset") { ⇒ actReset(p); }
+  when (action == "forum.seed") { ⇒ actSeed(p); }
+  when (action == "forum.list") { ⇒ actList(p); }
+  when (action == "forum.create") { ⇒ actCreate(p); }
+  when (action == "forum.get") { ⇒ actGet(p); }
+  when (action == "forum.reply") { ⇒ actReply(p); }
+  when (action == "forum.vote") { ⇒ actVote(p); }
+  when (action == "forum.delete") { ⇒ actDelete(p); }
+  when (action == "forum.search") { ⇒ actSearch(p); }
+  when (action == "forum.stats") { ⇒ actStats(p); }
+  ⇒ unknown();
+};
+
+handle ⇐ (req) {
+  when (not isRec(req)) { ⇒ bad("bad-request"); }
+  action ⇐ req.action;
+  when (not isStr(action)) { ⇒ bad("bad-request"); }
+  p ⇐ req.params;
+  when (not isRec(p)) { ⇒ bad("bad-request"); }
+  ⇒ route(action, p);
+};

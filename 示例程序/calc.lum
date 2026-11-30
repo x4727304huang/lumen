@@ -1,0 +1,177 @@
+// LUMEN — calc program (SPEC §3.2).
+// A light path: request shoots in, response shoots out. Loading this file has no
+// effects; everything below is a definition.
+
+// ------------------------------------------------------------ small helpers
+isStr ⇐ (x) { ⇒ kind(x) == "string"; };
+isRec ⇐ (x) { ⇒ kind(x) == "record"; };
+isList ⇐ (x) { ⇒ kind(x) == "list"; };
+isNum ⇐ (x) {
+  k ⇐ kind(x);
+  ⇒ k == "int" or k == "float";
+};
+
+// fmt: integers plain, floats shortest round-trip (text already does this)
+fmt ⇐ (x) { ⇒ text(norm(x)); };
+
+// toNum: accept numbers and numeric strings, otherwise void
+toNum ⇐ (v) {
+  when (isNum(v)) { ⇒ norm(v); }
+  when (isStr(v)) {
+    n ⇐ norm(v);
+    when (isNum(n)) { ⇒ n; }
+  }
+  ⇒ ␀;
+};
+
+bad ⇐ (code) { ⇒ @{ status: 400, body: @{ error: code } }; };
+ok ⇐ (body) { ⇒ @{ status: 200, body: body }; };
+unknown ⇐ () { ⇒ @{ status: 404, body: @{ error: "unknown-action" } }; };
+
+symOf ⇐ (op) {
+  when (op == "add") { ⇒ "+"; }
+  or (op == "sub") { ⇒ "-"; }
+  or (op == "mul") { ⇒ "*"; }
+  or (op == "div") { ⇒ "/"; }
+  or (op == "mod") { ⇒ "%"; }
+  ⇒ "**";
+};
+
+absOf ⇐ (x) { when (x < 0) { ⇒ -x; } ⇒ x; };
+
+applyOp ⇐ (op, a, b) {
+  when (op == "add") { ⇒ a + b; }
+  when (op == "sub") { ⇒ a - b; }
+  when (op == "mul") { ⇒ a * b; }
+  when (op == "div") { ⇒ a / b; }
+  when (op == "mod") { ⇒ a % b; }
+  ⇒ a ** b;
+};
+
+isOp ⇐ (op) { ⇒ contains(["add", "sub", "mul", "div", "mod", "pow"], op); };
+
+// ---------------------------------------------------------------- actions
+actPing ⇐ () {
+  ⇒ ok(@{ engine: "lumen", version: "1.0.0", program: "calc", ok: ✓ });
+};
+
+actCalc ⇐ (p) {
+  op ⇐ p.op;
+  when (not isStr(op)) { ⇒ bad("unknown-op"); }
+  when (not isOp(op)) { ⇒ bad("unknown-op"); }
+  a ⇐ toNum(p.a);
+  b ⇐ toNum(p.b);
+  when (a == ␀ or b == ␀) { ⇒ bad("bad-number"); }
+  when (op == "div" or op == "mod") {
+    when (b == 0) { ⇒ bad("divide-by-zero"); }
+  }
+  r ⇐ applyOp(op, a, b);
+  when (op == "pow" and absOf(r) > 1e15) { ⇒ bad("overflow"); }
+  ⇒ ok(@{ op: op, a: a, b: b, expr: fmt(a) + " " + symOf(op) + " " + fmt(b), result: r });
+};
+
+actCalcAll ⇐ (p) {
+  a ⇐ toNum(p.a);
+  b ⇐ toNum(p.b);
+  when (a == ␀ or b == ␀) { ⇒ bad("bad-number"); }
+  zero ⇐ b == 0;
+  results ⇐ @{ add: a + b, sub: a - b, mul: a * b, div: ␀, mod: ␀, pow: ␀ };
+  errors ⇐ @{ add: ␀, sub: ␀, mul: ␀, div: ␀, mod: ␀, pow: ␀ };
+  when (zero) {
+    errors ⇚ setfield(errors, "div", "divide-by-zero");
+    errors ⇚ setfield(errors, "mod", "divide-by-zero");
+  } else {
+    results ⇚ setfield(results, "div", a / b);
+    results ⇚ setfield(results, "mod", a % b);
+  }
+  pw ⇐ a ** b;
+  when (absOf(pw) > 1e15) {
+    errors ⇚ setfield(errors, "pow", "overflow");
+  } else {
+    results ⇚ setfield(results, "pow", pw);
+  }
+  ⇒ ok(@{ a: a, b: b, results: results, errors: errors });
+};
+
+// -------------------------------------------------------------------- RPN
+rpnStep ⇐ (st, tk) {
+  n ⇐ len(st);
+  when (tk == "neg") {
+    when (n < 1) { ⇒ @{ stack: st, error: "bad-rpn" }; }
+    ⇒ @{ stack: push(slice(st, 0, n - 1), -st[n - 1]), error: ␀ };
+  }
+  when (tk == "dup") {
+    when (n < 1) { ⇒ @{ stack: st, error: "bad-rpn" }; }
+    ⇒ @{ stack: push(st, st[n - 1]), error: ␀ };
+  }
+  when (tk == "swap") {
+    when (n < 2) { ⇒ @{ stack: st, error: "bad-rpn" }; }
+    ⇒ @{ stack: slice(st, 0, n - 2) + [st[n - 1], st[n - 2]], error: ␀ };
+  }
+  when (tk == "drop") {
+    when (n < 1) { ⇒ @{ stack: st, error: "bad-rpn" }; }
+    ⇒ @{ stack: slice(st, 0, n - 1), error: ␀ };
+  }
+  // binary operator: need two operands
+  when (n < 2) { ⇒ @{ stack: st, error: "bad-rpn" }; }
+  bb ⇐ st[n - 1];
+  aa ⇐ st[n - 2];
+  rest ⇐ slice(st, 0, n - 2);
+  when (tk == "+") { ⇒ @{ stack: push(rest, aa + bb), error: ␀ }; }
+  when (tk == "-") { ⇒ @{ stack: push(rest, aa - bb), error: ␀ }; }
+  when (tk == "*") { ⇒ @{ stack: push(rest, aa * bb), error: ␀ }; }
+  when (tk == "/") {
+    when (bb == 0) { ⇒ @{ stack: st, error: "divide-by-zero" }; }
+    ⇒ @{ stack: push(rest, aa / bb), error: ␀ };
+  }
+  when (tk == "%") {
+    when (bb == 0) { ⇒ @{ stack: st, error: "divide-by-zero" }; }
+    ⇒ @{ stack: push(rest, aa % bb), error: ␀ };
+  }
+  when (tk == "**") { ⇒ @{ stack: push(rest, aa ** bb), error: ␀ }; }
+  ⇒ @{ stack: st, error: "bad-rpn" };
+};
+
+actRpn ⇐ (p) {
+  tokens ⇐ p.tokens;
+  when (not isList(tokens)) { ⇒ bad("bad-request"); }
+  when (len(tokens) == 0) { ⇒ bad("bad-request"); }
+  st ⇐ [];
+  failure ⇐ "ok";
+  each raw of tokens {
+    when (failure == "ok") {
+      n ⇐ toNum(raw);
+      when (n != ␀) {
+        st ⇚ push(st, n);
+      } else {
+        step ⇐ rpnStep(st, text(raw));
+        when (step.error != ␀) {
+          failure ⇚ step.error;
+        } else {
+          st ⇚ step.stack;
+        }
+      }
+    }
+  }
+  when (failure != "ok") { ⇒ bad(failure); }
+  when (len(st) != 1) { ⇒ bad("bad-rpn"); }
+  ⇒ ok(@{ tokens: tokens, result: st[0] });
+};
+
+// ---------------------------------------------------------------- routing
+route ⇐ (action, p) {
+  when (action == "ping") { ⇒ actPing(); }
+  when (action == "calc") { ⇒ actCalc(p); }
+  when (action == "calc-all") { ⇒ actCalcAll(p); }
+  when (action == "calc-rpn") { ⇒ actRpn(p); }
+  ⇒ unknown();
+};
+
+handle ⇐ (req) {
+  when (not isRec(req)) { ⇒ bad("bad-request"); }
+  action ⇐ req.action;
+  when (not isStr(action)) { ⇒ bad("bad-request"); }
+  p ⇐ req.params;
+  when (not isRec(p)) { ⇒ bad("bad-request"); }
+  ⇒ route(action, p);
+};

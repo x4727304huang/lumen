@@ -1,0 +1,4 @@
+user ⇐ @{ name: "ada", score: 1 };
+user ⇚ setfield(user, "score", user.score + 1);
+beam user.name;
+beam text(user.score);

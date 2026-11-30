@@ -1,0 +1,6 @@
+acc ⇐ [];
+each i of [1, 2, 3, 4, 5] {
+  when (i == 4) { break; }
+  acc ⇚ push(acc, i);
+}
+⇒ acc;

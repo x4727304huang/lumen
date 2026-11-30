@@ -1,0 +1,2 @@
+beam "你好，Lumen";
+beam 1 + 2 * 3;

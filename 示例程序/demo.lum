@@ -1,0 +1,39 @@
+// LUMEN — demo program (SPEC §3.5). Minimal cross-engine sample.
+
+fibStep ⇐ (pair) { ⇒ [pair[1], pair[0] + pair[1]]; };
+
+fibList ⇐ (n) {
+  out ⇐ [];
+  i ⇐ 0;
+  pair ⇐ [0, 1];
+  repeat (i < n) {
+    out ⇚ push(out, pair[0]);
+    pair ⇚ fibStep(pair);
+    i ⇚ i + 1;
+  }
+  ⇒ out;
+};
+
+greet ⇐ (who) { ⇒ "hello " + upper(who); };
+
+actDemo ⇐ () {
+  words ⇐ split("a,b,c", ",");
+  ⇒ @{
+    status: 200,
+    body: @{
+      fib: fibList(11),
+      sorted: sort([5, 3, 9, 1, 7]),
+      words: len(words),
+      joined: join(["x", "y", "z"], "-"),
+      greeting: greet("world")
+    }
+  };
+};
+
+handle ⇐ (req) {
+  when (kind(req) != "record") { ⇒ @{ status: 400, body: @{ error: "bad-request" } }; }
+  action ⇐ req.action;
+  when (kind(action) != "string") { ⇒ @{ status: 400, body: @{ error: "bad-request" } }; }
+  when (action == "demo.run") { ⇒ actDemo(); }
+  ⇒ @{ status: 404, body: @{ error: "unknown-action" } };
+};

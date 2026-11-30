@@ -1,0 +1,646 @@
+// LUMEN — alias zoo + program self-test (SPEC §3.4), routes zoo.* / selftest.*
+//
+// Loading this file has no effects: it only defines helpers, the group table and
+// the two route handlers. Every spelling below is a COMPLETE, independently
+// evaluable LUMEN snippet; zoo.run evaluates each one in a brand-new interpreter
+// (through the `lang.eval` host function) and compares the module result with the
+// group's `kind`/`value`.
+
+// --------------------------------------------------------------- utilities
+isRec ⇐ (x) { ⇒ kind(x) == "record"; };
+isStr ⇐ (x) { ⇒ kind(x) == "string"; };
+isList ⇐ (x) { ⇒ kind(x) == "list"; };
+isNum ⇐ (x) { k ⇐ kind(x); ⇒ k == "int" or k == "float"; };
+
+ok ⇐ (body) { ⇒ @{ status: 200, body: body }; };
+bad ⇐ (code) { ⇒ @{ status: 400, body: @{ error: code } }; };
+unknown ⇐ () { ⇒ @{ status: 404, body: @{ error: "unknown-action" } }; };
+
+group ⇐ (id, semantics, kind, value, spellings) {
+  ⇒ @{ id: id, semantics: semantics, kind: kind, value: value, spellings: spellings };
+};
+
+// ------------------------------------------------------------ group table
+// Each group: one semantic, >= 3 interchangeable spellings, all evaluating to
+// the same kind/value in a fresh environment.
+groups ⇐ () {
+  ⇒ [
+    group("bind", "binding a name to a value", "int", 42, [
+      "x ⇐ 42; x;",
+      "x := 42; x;",
+      "x gets 42; x;",
+      "x bind 42; x;",
+      "x is 42; x;"
+    ]),
+    group("rebind", "rebinding an existing name", "int", 42, [
+      "x ⇐ 1; x ⇚ 42; x;",
+      "x ⇐ 1; x reassign 42; x;",
+      "x ⇐ 1; x setv 42; x;",
+      "x ⇐ 1; x mut 42; x;"
+    ]),
+    group("module-result-return", "module result from a top-level return", "int", 3, [
+      "⇒ 3;",
+      "give 3;",
+      "yield 3;",
+      "^ 3;",
+      "x ⇐ 3; ⇒ x;"
+    ]),
+    group("module-result-expr", "module result from a trailing bare expression", "int", 3, [
+      "3;",
+      "x ⇐ 1; x + 2;",
+      "1 + 2"
+    ]),
+    group("print-statement", "printing to the host log", "void", ␀, [
+      'beam "x";',
+      'show "x";',
+      'shine "x";',
+      '◇ "x";'
+    ]),
+    group("if", "conditional blocks", "int", 1, [
+      "when (✓) { ⇒ 1; } or (✗) { ⇒ 2; } else { ⇒ 3; }",
+      "if (✓) { ⇒ 1; } elif (✗) { ⇒ 2; } fallback { ⇒ 3; }",
+      "whether (✓) { ⇒ 1; } otherwise (✗) { ⇒ 2; } :: { ⇒ 3; }",
+      "? (✓) { ⇒ 1; } or (✗) { ⇒ 2; } else { ⇒ 3; }"
+    ]),
+    group("while", "while loops", "int", 3, [
+      "x ⇐ 0; repeat (x < 3) { x ⇚ x + 1; } x;",
+      "x ⇐ 0; while (x < 3) { x ⇚ x + 1; } x;",
+      "x ⇐ 0; ◎ (x < 3) { x ⇚ x + 1; } x;"
+    ]),
+    group("foreach", "iterating a list", "int", 6, [
+      "s ⇐ 0; each x of [1, 2, 3] { s ⇚ s + x; } s;",
+      "s ⇐ 0; for x in [1, 2, 3] { s ⇚ s + x; } s;",
+      "s ⇐ 0; every x across [1, 2, 3] { s ⇚ s + x; } s;",
+      "s ⇐ 0; ⟳ x within [1, 2, 3] { s ⇚ s + x; } s;"
+    ]),
+    group("func-arrow", "arrow-style function definitions", "int", 5, [
+      "add ⇐ (a, b) { ⇒ a + b; }; add(2, 3);",
+      "add := (a, b) { ⇒ a + b; }; add(2, 3);",
+      "add is (a, b) { ⇒ a + b; }; add(2, 3);"
+    ]),
+    group("func-prefix", "prefix-style function definitions", "int", 5, [
+      "define add(a, b) { ⇒ a + b; }; add(2, 3);",
+      "def add(a, b) { ⇒ a + b; }; add(2, 3);",
+      "fn add(a, b) { ⇒ a + b; }; add(2, 3);",
+      "λ add(a, b) { ⇒ a + b; }; add(2, 3);"
+    ]),
+    group("return", "returning from a function", "int", 7, [
+      "f ⇐ () { ⇒ 7; }; f();",
+      "f ⇐ () { give 7; }; f();",
+      "f ⇐ () { yield 7; }; f();",
+      "f ⇐ () { ^ 7; }; f();"
+    ]),
+    group("break", "leaving a loop early", "int", 3, [
+      "s ⇐ 0; each x of [1,2,3,4] { when (x == 3) { break; } s ⇚ s + x; } s;",
+      "s ⇐ 0; each x of [1,2,3,4] { when (x == 3) { leave; } s ⇚ s + x; } s;",
+      "s ⇐ 0; each x of [1,2,3,4] { when (x == 3) { cut; } s ⇚ s + x; } s;",
+      "s ⇐ 0; each x of [1,2,3,4] { when (x == 3) { ⊘; } s ⇚ s + x; } s;"
+    ]),
+    group("continue", "skipping a loop iteration", "int", 4, [
+      "s ⇐ 0; each x of [1,2,3,4] { when (x == 2) { continue; } when (x == 4) { break; } s ⇚ s + x; } s;",
+      "s ⇐ 0; each x of [1,2,3,4] { when (x == 2) { next; } when (x == 4) { break; } s ⇚ s + x; } s;",
+      "s ⇐ 0; each x of [1,2,3,4] { when (x == 2) { again; } when (x == 4) { break; } s ⇚ s + x; } s;",
+      "s ⇐ 0; each x of [1,2,3,4] { when (x == 2) { ⊚; } when (x == 4) { break; } s ⇚ s + x; } s;"
+    ]),
+    group("string-quotes", "string literal delimiters", "string", "ab", [
+      '"ab";',
+      "'ab';",
+      "⟪ab⟫;",
+      "«ab»;",
+      "⟨ab⟩;"
+    ]),
+    group("bool-true", "true literals", "bool", ✓, [
+      "✓;",
+      "true;",
+      "on;",
+      "yes;"
+    ]),
+    group("bool-false", "false literals", "bool", ✗, [
+      "✗;",
+      "false;",
+      "off;",
+      "no;"
+    ]),
+    group("void", "the empty value", "void", ␀, [
+      "␀;",
+      "nil;",
+      "null;",
+      "none;",
+      "void;"
+    ]),
+    group("record-literal", "record literals and keys", "int", 2, [
+      "@{ a: 1, b: 2 }.b;",
+      '@{ "a": 1, "b": 2 }["b"];',
+      '@{ a: 1, b: 2 }["b"];'
+    ]),
+    group("list-literal", "list literals and indexing", "int", 30, [
+      "[10, 20, 30][2];",
+      "[10, 20, 30][-1];",
+      "xs ⇐ [10, 20, 30]; xs[len(xs) - 1];"
+    ]),
+    group("comments", "comment spellings", "int", 1, [
+      "// line comment\n1;",
+      "# hash comment\n1;",
+      "/// triple slash comment\n1;",
+      "1; // trailing comment"
+    ]),
+    group("statement-terminators", "statement terminators", "int", 3, [
+      "x ⇐ 1; y ⇐ 2; x + y;",
+      "x ⇐ 1 ◇ y ⇐ 2 ◇ x + y ◇",
+      "x ⇐ 1; y ⇐ 2 ◇ x + y"
+    ]),
+    group("nested-blocks", "nested blocks", "int", 7, [
+      "when (✓) { when (✓) { ⇒ 7; } }",
+      "f ⇐ () { when (✓) { ⇒ 7; } }; f();",
+      "when (✓) { 1; 2; 3; 4; 5; 6; 7; } ⇒ 7;"
+    ]),
+    group("len", "length of string/list/record", "int", 4, [
+      'len("abcd");',
+      'length("abcd");',
+      'size("abcd");',
+      '⟦⟧("abcd");'
+    ]),
+    group("text", "converting to text", "string", "12", [
+      "text(12);",
+      "str(12);",
+      "string(12);",
+      "render(12);"
+    ]),
+    group("number", "parsing numbers", "float", 3.5, [
+      'number("3.5");',
+      'num("3.5");',
+      'parse("3.5");',
+      '⌗("3.5");'
+    ]),
+    group("norm", "normalising numbers", "int", 4, [
+      "norm(4.0);",
+      'smooth("4.0");',
+      'calm("4");',
+      '⇢("4");'
+    ]),
+    group("lower", "lower-casing", "string", "ab", [
+      'lower("AB");',
+      'soft("AB");',
+      'down("AB");',
+      '⇣("AB");'
+    ]),
+    group("upper", "upper-casing", "string", "AB", [
+      'upper("ab");',
+      'loud("ab");',
+      'up("ab");',
+      '⇡("ab");'
+    ]),
+    group("split", "splitting a string", "list", ["a", "b"], [
+      'split("a,b", ",");',
+      'cleave("a,b", ",");',
+      'cut("a,b", ",");',
+      '⋮("ab", "");'
+    ]),
+    group("join", "joining a list", "string", "a-b", [
+      'join(["a", "b"], "-");',
+      'stitch(["a", "b"], "-");',
+      'glue(["a", "b"], "-");',
+      '⧺(["a", "b"], "-");'
+    ]),
+    group("contains", "membership tests", "bool", ✓, [
+      'has("abc", "b");',
+      "contains([1, 2], 2);",
+      'holds(@{ a: 1 }, "a");',
+      '∋("xyz", "y");'
+    ]),
+    group("keys", "record keys", "list", ["a", "b"], [
+      "keys(@{ a: 1, b: 2 });",
+      "fields(@{ a: 1, b: 2 });",
+      "facets(@{ a: 1, b: 2 });",
+      "⌸(@{ a: 1, b: 2 });"
+    ]),
+    group("values", "record values", "list", [1, 2], [
+      "values(@{ a: 1, b: 2 });",
+      "contents(@{ a: 1, b: 2 });",
+      "beats(@{ a: 1, b: 2 });",
+      "⌹(@{ a: 1, b: 2 });"
+    ]),
+    group("append", "appending to a list", "list", [1, 2], [
+      "push([1], 2);",
+      "append([1], 2);",
+      "add([1], 2);",
+      "⤷([1], 2);"
+    ]),
+    group("slice", "slicing strings and lists", "string", "bc", [
+      'slice("abcd", 1, 3);',
+      'carve("abcd", 1, 3);',
+      'range("abcd", 1, 3);',
+      '⌗⌗("abcd", 1, 3);'
+    ]),
+    group("sort", "sorting a list", "list", [1, 2, 3], [
+      "sort([3, 1, 2]);",
+      "order([3, 1, 2]);",
+      "rank([3, 1, 2]);",
+      "⇅([3, 1, 2]);"
+    ]),
+    group("sum", "summing a list", "int", 6, [
+      "sum([1, 2, 3]);",
+      "total([1, 2, 3]);",
+      "tally([1, 2, 3]);",
+      "Σ([1, 2, 3]);"
+    ]),
+    group("setfield", "returning a record with one field changed", "record", @{ a: 1, b: 2 }, [
+      'assoc(@{ a: 1 }, "b", 2);',
+      'setfield(@{ a: 1 }, "b", 2);',
+      'with(@{ a: 1 }, "b", 2);',
+      '⌸⌸(@{ a: 1 }, "b", 2);'
+    ]),
+    group("json", "serialising to compact JSON", "string", '{"a":1}', [
+      "json(@{ a: 1 });",
+      "freeze(@{ a: 1 });",
+      "serial(@{ a: 1 });",
+      "⌘(@{ a: 1 });"
+    ]),
+    group("kind", "type names", "string", "int", [
+      "kind(1);",
+      "typeof(1);",
+      "type(1);"
+    ]),
+    group("attempt", "capturing a call result", "bool", ✓, [
+      "attempt(() { ⇒ 5; }).ok;",
+      "try(() { ⇒ 5; }).ok;",
+      "capture(() { ⇒ 5; }).ok;"
+    ]),
+    group("field-access", "field and index access", "int", 9, [
+      "@{ nested: @{ deep: 9 } }.nested.deep;",
+      '@{ nested: @{ deep: 9 } }["nested"]["deep"];',
+      '@{ nested: @{ deep: 9 } }.nested["deep"];'
+    ]),
+    group("logic-and", "logical conjunction", "bool", ✗, [
+      "✓ and ✗;",
+      "✓ && ✗;",
+      "✓ ⊕ ✗;"
+    ]),
+    group("logic-or", "logical disjunction", "bool", ✓, [
+      "✓ or ✗;",
+      "✓ || ✗;",
+      "✓ ⊗ ✗;"
+    ]),
+    group("logic-not", "logical negation", "bool", ✓, [
+      "not ✗;",
+      "! ✗;",
+      "∼ ✗;"
+    ]),
+    group("equality", "deep equality", "bool", ✓, [
+      "1 == 1.0;",
+      '"same" == "same";',
+      "@{ a: 1, b: [2] } == @{ b: [2], a: 1 };",
+      "[1, [2]] == [1, [2]];"
+    ]),
+    group("arithmetic", "arithmetic reaching six", "int", 6, [
+      "2 * 3;",
+      "10 - 4;",
+      "12 / 2;",
+      "1 + 2 + 3;"
+    ]),
+    group("string-concat", "string concatenation", "string", "ab", [
+      '"a" + "b";',
+      'join(["a", "b"], "");',
+      'text("a") + "b";'
+    ]),
+    group("precedence", "operator precedence", "int", 19, [
+      "1 + 2 * 3 ** 2;",
+      "1 + 2 * 9;",
+      "(1 + 2) * 3 ** 2 - 8;"
+    ]),
+    group("recursion", "recursive functions", "int", 55, [
+      "fib ⇐ (n) { when (n < 2) { ⇒ n; } ⇒ fib(n - 1) + fib(n - 2); }; fib(10);",
+      "define fib(n) { when (n < 2) { ⇒ n; } ⇒ fib(n - 1) + fib(n - 2); }; fib(10);",
+      "fn fib(n) { when (n < 2) { ⇒ n; } give fib(n - 1) + fib(n - 2); }; fib(10);"
+    ]),
+    group("closure", "closures capturing locals", "int", 8, [
+      "make ⇐ (n) { ⇒ (m) { ⇒ n + m; }; }; add5 ⇐ make(5); add5(3);",
+      "make ⇐ (n) { ⇒ (m) { give n + m; }; }; f ⇐ make(6); f(2);",
+      "define make(n) { ⇒ (m) { ⇒ n + m; }; }; g ⇐ make(7); g(1);"
+    ]),
+    group("host-call", "host functions through the backtick FFI", "int", 0, [
+      'len(`store.list`("zoo-none"));',
+      'len(store.list("zoo-none"));',
+      '⟦⟧(`store.list`("zoo-none"));'
+    ])
+  ];
+};
+
+// ---------------------------------------------------------------- judging
+judge ⇐ (g, v) {
+  when (kind(v) != g.kind) {
+    ⇒ @{ ok: ✗, error: "kind " + kind(v) + " should be " + g.kind };
+  }
+  when (not (v == g.value)) {
+    ⇒ @{ ok: ✗, error: "value " + text(v) + " should be " + text(g.value) };
+  }
+  ⇒ @{ ok: ✓, error: ␀ };
+};
+
+zooRun ⇐ () {
+  passed ⇐ 0;
+  failed ⇐ 0;
+  failures ⇐ [];
+  each g of groups() {
+    each spelling of g.spellings {
+      probe ⇐ attempt(() { ⇒ `lang.eval`(spelling); });
+      verdict ⇐ @{ ok: ✗, error: probe.error };
+      when (probe.ok) { verdict ⇚ judge(g, probe.value); }
+      when (verdict.ok) {
+        passed ⇚ passed + 1;
+      } else {
+        failed ⇚ failed + 1;
+        failures ⇚ push(failures, @{ id: g.id, spelling: spelling, error: verdict.error });
+      }
+    }
+  }
+  ⇒ ok(@{ passed: passed, failed: failed, ok: failed == 0, failures: failures });
+};
+
+zooGroups ⇐ () {
+  all ⇐ groups();
+  total ⇐ 0;
+  each g of all { total ⇚ total + len(g.spellings); }
+  ⇒ ok(@{ groups: all, count: len(all), spellings: total });
+};
+
+zooExamples ⇐ () {
+  md ⇐ "## LUMEN alias zoo\n\nEvery row is one semantic with interchangeable spellings; all of them evaluate to the same value in a fresh environment.\n\n";
+  each g of groups() {
+    md ⇚ md + "### " + g.id + " — " + g.semantics + " (" + g.kind + ")\n\n";
+    each spelling of g.spellings {
+      md ⇚ md + "- `" + spelling + "`\n";
+    }
+    md ⇚ md + "\n";
+  }
+  ⇒ ok(@{ markdown: md });
+};
+
+// -------------------------------------------------------------- selftest
+case ⇐ (name, okFlag, detail) { ⇒ @{ name: name, ok: okFlag, detail: detail }; };
+
+// run one request against another LUMEN program through lang.run
+drive ⇐ (file, action, params) {
+  req ⇐ @{ action: action, params: params };
+  ⇒ attempt(() { ⇒ `lang.run`(file, "handle", [req]); });
+};
+
+NOW ⇐ "2024-05-01T12:00:00.000Z";
+
+checkCalc ⇐ (cases) {
+  addCase ⇐ (name, op, a, b, want) {
+    probe ⇐ drive("calc.lum", "calc", @{ op: op, a: a, b: b });
+    good ⇐ ✗;
+    when (probe.ok) {
+      good ⇚ probe.value.status == 200 and probe.value.body.result == want;
+    }
+    cases ⇚ push(cases, case(name, good, @{ op: op, a: a, b: b, want: want, got: probe }));
+    ⇒ cases;
+  };
+  cases ⇚ addCase("calc add", "add", 2, 3, 5);
+  cases ⇚ addCase("calc sub", "sub", 9, 4, 5);
+  cases ⇚ addCase("calc mul", "mul", 6, 7, 42);
+  cases ⇚ addCase("calc div", "div", 7, 2, 3.5);
+  cases ⇚ addCase("calc mod", "mod", 7, 3, 1);
+  cases ⇚ addCase("calc pow", "pow", 2, 8, 256);
+  ⇒ cases;
+};
+
+selftestRun ⇐ () {
+  cases ⇐ [];
+
+  // ---- ping ---------------------------------------------------------
+  ping ⇐ drive("calc.lum", "ping", @{});
+  pingOk ⇐ ✗;
+  when (ping.ok) {
+    pingOk ⇚ ping.value.status == 200
+      and ping.value.body.engine == "lumen"
+      and ping.value.body.program == "calc"
+      and ping.value.body.ok == ✓;
+  }
+  cases ⇚ push(cases, case("calc ping", pingOk, ping));
+
+  // ---- calculator ---------------------------------------------------
+  cases ⇚ checkCalc(cases);
+
+  divZero ⇐ drive("calc.lum", "calc", @{ op: "div", a: 1, b: 0 });
+  dzOk ⇐ ✗;
+  when (divZero.ok) {
+    dzOk ⇚ divZero.value.status == 400 and divZero.value.body.error == "divide-by-zero";
+  }
+  cases ⇚ push(cases, case("calc divide-by-zero", dzOk, divZero));
+
+  badOp ⇐ drive("calc.lum", "calc", @{ op: "nope", a: 1, b: 2 });
+  badOpOk ⇐ ✗;
+  when (badOp.ok) { badOpOk ⇚ badOp.value.status == 400 and badOp.value.body.error == "unknown-op"; }
+  cases ⇚ push(cases, case("calc unknown op", badOpOk, badOp));
+
+  badNum ⇐ drive("calc.lum", "calc", @{ op: "add", a: "x", b: 1 });
+  badNumOk ⇐ ✗;
+  when (badNum.ok) { badNumOk ⇚ badNum.value.status == 400 and badNum.value.body.error == "bad-number"; }
+  cases ⇚ push(cases, case("calc bad number", badNumOk, badNum));
+
+  numStr ⇐ drive("calc.lum", "calc", @{ op: "add", a: "12", b: "3.5" });
+  numStrOk ⇐ ✗;
+  when (numStr.ok) { numStrOk ⇚ numStr.value.status == 200 and numStr.value.body.result == 15.5; }
+  cases ⇚ push(cases, case("calc numeric strings", numStrOk, numStr));
+
+  allOps ⇐ drive("calc.lum", "calc-all", @{ a: 9, b: 4 });
+  allOk ⇐ ✗;
+  when (allOps.ok) {
+    r ⇐ allOps.value.body.results;
+    allOk ⇚ allOps.value.status == 200 and r.add == 13 and r.sub == 5 and r.mul == 36
+      and r.div == 2.25 and r.mod == 1 and r.pow == 6561;
+  }
+  cases ⇚ push(cases, case("calc-all results", allOk, allOps));
+
+  rpn ⇐ drive("calc.lum", "calc-rpn", @{ tokens: [3, 4, "+", 2, "*"] });
+  rpnOk ⇐ ✗;
+  when (rpn.ok) { rpnOk ⇚ rpn.value.status == 200 and rpn.value.body.result == 14; }
+  cases ⇚ push(cases, case("calc-rpn multiply", rpnOk, rpn));
+
+  rpnNeg ⇐ drive("calc.lum", "calc-rpn", @{ tokens: ["10", "2", "/", "neg"] });
+  rpnNegOk ⇐ ✗;
+  when (rpnNeg.ok) { rpnNegOk ⇚ rpnNeg.value.status == 200 and rpnNeg.value.body.result == -5; }
+  cases ⇚ push(cases, case("calc-rpn neg", rpnNegOk, rpnNeg));
+
+  rpnEmpty ⇐ drive("calc.lum", "calc-rpn", @{ tokens: [] });
+  rpnEmptyOk ⇐ ✗;
+  when (rpnEmpty.ok) { rpnEmptyOk ⇚ rpnEmpty.value.status == 400; }
+  cases ⇚ push(cases, case("calc-rpn empty tokens", rpnEmptyOk, rpnEmpty));
+
+  rpnLeft ⇐ drive("calc.lum", "calc-rpn", @{ tokens: [1, 2, "+", "+"] });
+  rpnLeftOk ⇐ ✗;
+  when (rpnLeft.ok) { rpnLeftOk ⇚ rpnLeft.value.status == 400 and rpnLeft.value.body.error == "bad-rpn"; }
+  cases ⇚ push(cases, case("calc-rpn leftovers", rpnLeftOk, rpnLeft));
+
+  rpnZero ⇐ drive("calc.lum", "calc-rpn", @{ tokens: [1, 0, "/"] });
+  rpnZeroOk ⇐ ✗;
+  when (rpnZero.ok) { rpnZeroOk ⇚ rpnZero.value.status == 400 and rpnZero.value.body.error == "divide-by-zero"; }
+  cases ⇚ push(cases, case("calc-rpn divide-by-zero", rpnZeroOk, rpnZero));
+
+  // ---- forum --------------------------------------------------------
+  reset ⇐ drive("forum.lum", "forum.reset", @{ now: NOW });
+  resetOk ⇐ ✗;
+  when (reset.ok) { resetOk ⇚ reset.value.status == 200 and reset.value.body.count == 0; }
+  cases ⇚ push(cases, case("forum reset", resetOk, reset));
+
+  seed ⇐ drive("forum.lum", "forum.seed", @{ now: NOW });
+  seedOk ⇐ ✗;
+  when (seed.ok) { seedOk ⇚ seed.value.status == 200 and seed.value.body.seeded == 3 and seed.value.body.count == 3; }
+  cases ⇚ push(cases, case("forum seed", seedOk, seed));
+
+  listed ⇐ drive("forum.lum", "forum.list", @{});
+  listOk ⇐ ✗;
+  when (listed.ok) {
+    l ⇐ listed.value.body;
+    listOk ⇚ listed.value.status == 200 and l.count == 3 and l.posts[0].id == 3 and l.posts[2].id == 1;
+  }
+  cases ⇚ push(cases, case("forum list newest first", listOk, listed));
+
+  created ⇐ drive("forum.lum", "forum.create", @{ author: "ada", title: "Zoo post", body: "written by selftest", now: NOW });
+  createOk ⇐ ✗;
+  when (created.ok) {
+    createOk ⇚ created.value.status == 200 and created.value.body.post.id == 4
+      and created.value.body.post.score == 0 and created.value.body.post.replies == [];
+  }
+  cases ⇚ push(cases, case("forum create", createOk, created));
+
+  fetched ⇐ drive("forum.lum", "forum.get", @{ id: 4 });
+  getOk ⇐ ✗;
+  when (fetched.ok) { getOk ⇚ fetched.value.status == 200 and fetched.value.body.post.title == "Zoo post"; }
+  cases ⇚ push(cases, case("forum get", getOk, fetched));
+
+  missing ⇐ drive("forum.lum", "forum.get", @{ id: 999 });
+  missingOk ⇐ ✗;
+  when (missing.ok) { missingOk ⇚ missing.value.status == 404 and missing.value.body.error == "not-found"; }
+  cases ⇚ push(cases, case("forum get missing", missingOk, missing));
+
+  replied ⇐ drive("forum.lum", "forum.reply", @{ id: 4, author: "grace", body: "a reply", now: NOW });
+  replyOk ⇐ ✗;
+  when (replied.ok) {
+    replyOk ⇚ replied.value.status == 200 and len(replied.value.body.post.replies) == 1
+      and replied.value.body.post.replies[0].id == 1;
+  }
+  cases ⇚ push(cases, case("forum reply", replyOk, replied));
+
+  voted ⇐ drive("forum.lum", "forum.vote", @{ id: 4, delta: 1 });
+  voteOk ⇐ ✗;
+  when (voted.ok) { voteOk ⇚ voted.value.status == 200 and voted.value.body.post.score == 1; }
+  cases ⇚ push(cases, case("forum vote", voteOk, voted));
+
+  badDelta ⇐ drive("forum.lum", "forum.vote", @{ id: 4, delta: 5 });
+  badDeltaOk ⇐ ✗;
+  when (badDelta.ok) { badDeltaOk ⇚ badDelta.value.status == 400 and badDelta.value.body.error == "bad-delta"; }
+  cases ⇚ push(cases, case("forum bad delta", badDeltaOk, badDelta));
+
+  searched ⇐ drive("forum.lum", "forum.search", @{ q: "ZOO" });
+  searchOk ⇐ ✗;
+  when (searched.ok) {
+    searchOk ⇚ searched.value.status == 200 and searched.value.body.count == 1
+      and searched.value.body.posts[0].id == 4;
+  }
+  cases ⇚ push(cases, case("forum search is case-insensitive", searchOk, searched));
+
+  emptyQ ⇐ drive("forum.lum", "forum.search", @{ q: "" });
+  emptyQOk ⇐ ✗;
+  when (emptyQ.ok) { emptyQOk ⇚ emptyQ.value.status == 400 and emptyQ.value.body.error == "bad-request"; }
+  cases ⇚ push(cases, case("forum search empty query", emptyQOk, emptyQ));
+
+  stats ⇐ drive("forum.lum", "forum.stats", @{});
+  statsOk ⇐ ✗;
+  when (stats.ok) {
+    b ⇐ stats.value.body;
+    statsOk ⇚ stats.value.status == 200 and b.count == 4 and b.replies == 1 and b.votes == 1
+      and b.top.id == 4;
+  }
+  cases ⇚ push(cases, case("forum stats", statsOk, stats));
+
+  deleted ⇐ drive("forum.lum", "forum.delete", @{ id: 4 });
+  deleteOk ⇐ ✗;
+  when (deleted.ok) { deleteOk ⇚ deleted.value.status == 200 and deleted.value.body.deleted == ✓; }
+  cases ⇚ push(cases, case("forum delete", deleteOk, deleted));
+
+  gone ⇐ drive("forum.lum", "forum.get", @{ id: 4 });
+  goneOk ⇐ ✗;
+  when (gone.ok) { goneOk ⇚ gone.value.status == 404; }
+  cases ⇚ push(cases, case("forum get after delete", goneOk, gone));
+
+  noRoute ⇐ drive("forum.lum", "forum.nope", @{});
+  noRouteOk ⇐ ✗;
+  when (noRoute.ok) { noRouteOk ⇚ noRoute.value.status == 404 and noRoute.value.body.error == "unknown-action"; }
+  cases ⇚ push(cases, case("forum unknown action", noRouteOk, noRoute));
+
+  // ---- demo ---------------------------------------------------------
+  demo ⇐ drive("demo.lum", "demo.run", @{});
+  demoOk ⇐ ✗;
+  when (demo.ok) {
+    db ⇐ demo.value.body;
+    demoOk ⇚ demo.value.status == 200
+      and json(db.fib) == "[0,1,1,2,3,5,8,13,21,34,55]"
+      and json(db.sorted) == "[1,3,5,7,9]"
+      and db.words == 3 and db.joined == "x-y-z" and db.greeting == "hello WORLD";
+  }
+  cases ⇚ push(cases, case("demo.run", demoOk, demo));
+
+  // ---- builtins -----------------------------------------------------
+  builtinsOk ⇐ len("abcd") == 4
+    and upper("ab") == "AB"
+    and lower("AB") == "ab"
+    and join(split("a,b,c", ","), "-") == "a-b-c"
+    and sort([3, 1, 2]) == [1, 2, 3]
+    and sum([1, 2, 3]) == 6
+    and number("3.5") == 3.5
+    and norm(4.0) == 4
+    and has("abc", "b")
+    and keys(@{ a: 1 }) == ["a"]
+    and values(@{ a: 1 }) == [1]
+    and push([1], 2) == [1, 2]
+    and slice("abcd", 1, 3) == "bc"
+    and setfield(@{ a: 1 }, "b", 2) == @{ a: 1, b: 2 }
+    and json(@{ a: 1 }) == '{"a":1}'
+    and kind(1) == "int";
+  cases ⇚ push(cases, case("builtin functions", builtinsOk, ␀));
+
+  // ---- determinism across fresh interpreters ------------------------
+  srcA ⇐ "total ⇐ 0; each i of [1, 2, 3, 4] { total ⇚ total + i; } total;";
+  first ⇐ attempt(() { ⇒ `lang.eval`(srcA); });
+  second ⇐ attempt(() { ⇒ `lang.eval`(srcA); });
+  detOk ⇐ first.ok and second.ok and first.value == 10 and second.value == 10;
+  cases ⇚ push(cases, case("deterministic module result", detOk, @{ first: first.value, second: second.value }));
+
+  // ---- error capture ------------------------------------------------
+  caught ⇐ attempt(() { ⇒ `lang.eval`("1 / 0;"); });
+  catchOk ⇐ caught.ok == ✗ and contains(caught.error, "divide-by-zero");
+  cases ⇚ push(cases, case("runtime error is reported", catchOk, caught));
+
+  parseErr ⇐ attempt(() { ⇒ `lang.eval`("1 +;"); });
+  parseOk ⇐ parseErr.ok == ✗;
+  cases ⇚ push(cases, case("parse error is reported", parseOk, parseErr));
+
+  // ---- tally --------------------------------------------------------
+  passed ⇐ 0;
+  failed ⇐ 0;
+  each c of cases {
+    when (c.ok) { passed ⇚ passed + 1; } else { failed ⇚ failed + 1; }
+  }
+  ⇒ ok(@{ passed: passed, failed: failed, ok: failed == 0, cases: cases });
+};
+
+// ---------------------------------------------------------------- routing
+route ⇐ (action, p) {
+  when (action == "zoo.groups") { ⇒ zooGroups(); }
+  when (action == "zoo.run") { ⇒ zooRun(); }
+  when (action == "zoo.examples") { ⇒ zooExamples(); }
+  when (action == "selftest.run") { ⇒ selftestRun(); }
+  ⇒ unknown();
+};
+
+handle ⇐ (req) {
+  when (not isRec(req)) { ⇒ bad("bad-request"); }
+  action ⇐ req.action;
+  when (not isStr(action)) { ⇒ bad("bad-request"); }
+  p ⇐ req.params;
+  when (not isRec(p)) { ⇒ bad("bad-request"); }
+  ⇒ route(action, p);
+};

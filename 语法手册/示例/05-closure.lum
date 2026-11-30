@@ -1,0 +1,6 @@
+adder ⇐ (n) {
+  inner ⇐ (m) { ⇒ n + m; };
+  ⇒ inner;
+};
+add5 ⇐ adder(5);
+⇒ add5(37);

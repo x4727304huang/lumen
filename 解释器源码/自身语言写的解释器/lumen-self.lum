@@ -1,0 +1,1603 @@
+// ============================================================================
+// LUMEN — self-hosted interpreter (core subset, selfhost/SELFHOST_SPEC.md §2)
+//
+// This file is a LUMEN program that interprets LUMEN.  It runs on the
+// reference engine and exposes the self-hosting interface:
+//
+//   sh_version()             -> "selfhost-1"
+//   sh_eval(source)          -> @{ ok: ✓, value, log } | @{ ok: ✗, kind, message, line }
+//   sh_run(source, fn, args) -> same shape, value = fn(args...) after the module
+//
+// Hard rule: it never raises.  Interpreted-program failures are signalled by
+// `fail`, which raises a host error whose message carries kind/line/message;
+// the single guard in sh_eval/sh_run turns that back into an ok:✗ record.
+// Print (beam) inside the interpreted program appends to `log`.
+// ============================================================================
+
+
+// ------------------------------------------------------------------ errors --
+// ============================================================
+// 常量（必须写在所有函数之前：本语言的环境是不可变的，
+//       函数只能捕获「定义它那一刻」已存在的名字）
+// ============================================================
+MAGIC ⇐ "@@lumen-self@@";
+
+MAXI ⇐ 9007199254740992;
+
+ASCII_CHARS ⇐ " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+
+LATIN1_CHARS ⇐ " ¡¢£¤¥¦§¨©ª«¬­®¯°±²³´µ¶·¸¹º»¼½¾¿ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖ×ØÙÚÛÜÝÞßàáâãäåæçèéêëìíîïðñòóôõö÷øùúûüýþÿ";
+
+OP2 ⇐ ["⌗⌗", "⌸⌸", "⟦⟧", "**", "<=", ">=", "==", "!=", "&&", "||", ":=", "::"];
+
+OP2NAMES ⇐ ["⌗⌗", "⌸⌸", "⟦⟧"];
+
+OP1 ⇐ ";◇⇐⇚⇒⊘⊚⊕⊗∼*/%+-<>=!()[]{},:.@?^✓✗␀⟦⟧⌗⌸⌹⌘Σ⇡⇣⇢⤷⇅∋⋮⧺◎⟳λ";
+
+QUOTES ⇐ "\"'⟪«⟨";
+
+BUILTIN_SYMS ⇐ ["⟦⟧", "⌗", "⌘", "Σ", "⇡", "⇣", "⇢", "⤷", "⇅", "∋", "⋮", "⧺", "⌗⌗", "⌸⌸", "⌸", "⌹"];
+
+BI_ALIASES ⇐ [
+  ["len", "length", "size", "⟦⟧"],
+  ["text", "str", "string", "render"],
+  ["number", "num", "parse", "⌗"],
+  ["norm", "smooth", "calm", "⇢"],
+  ["lower", "soft", "down", "⇣"],
+  ["upper", "loud", "up", "⇡"],
+  ["split", "cleave", "cut", "⋮"],
+  ["join", "stitch", "glue", "⧺"],
+  ["contains", "has", "holds", "∋"],
+  ["keys", "fields", "facets", "⌸"],
+  ["values", "contents", "beats", "⌹"],
+  ["push", "append", "add", "⤷"],
+  ["slice", "carve", "range", "⌗⌗"],
+  ["sort", "order", "rank", "⇅"],
+  ["sum", "total", "tally", "Σ"],
+  ["setfield", "assoc", "with", "⌸⌸"],
+  ["json", "freeze", "serial", "⌘"],
+  ["kind", "typeof", "type"],
+  ["attempt", "try", "capture"]
+];
+
+BI ⇐ @{
+  len: (a) { ⇒ len(a[0]); },
+  text: (a) { ⇒ txtV(a[0]); },
+  number: (a) { ⇒ number(a[0]); },
+  norm: (a) { ⇒ norm(a[0]); },
+  lower: (a) { ⇒ lower(a[0]); },
+  upper: (a) { ⇒ upper(a[0]); },
+  split: (a) { ⇒ split(a[0], a[1]); },
+  join: (a) { ⇒ join(a[0], a[1]); },
+  contains: (a) { ⇒ contains(a[0], a[1]); },
+  keys: (a) { ⇒ keys(a[0]); },
+  values: (a) { ⇒ values(a[0]); },
+  push: (a) { ⇒ push(a[0], a[1]); },
+  slice: (a) { ⇒ slice(a[0], a[1], a[2]); },
+  sort: (a) { ⇒ sort(a[0]); },
+  sum: (a) { ⇒ sum(a[0]); },
+  setfield: (a) { ⇒ setfield(a[0], a[1], a[2]); },
+  kind: (a) { ⇒ kind(a[0]); }
+};
+
+KNOWN_HOSTS ⇐ [
+  "store.list", "store.get", "store.put", "store.patch", "store.remove",
+  "store.count", "store.clear", "clock.now", "lib.say", "lib.emit",
+  "lang.eval", "lang.run", "lang.names",
+  "moku.diao", "moku.lie", "ku.lie", "ku.qu", "ku.cun", "ku.gai", "ku.shan",
+  "ku.shu", "ku.qing", "ku.biao", "ku.zheng", "ku.beifen", "ku.huifu",
+  "shike.xianzai", "shike.jintian", "shike.bendi", "rizhi.shuo", "rizhi.fa",
+  "ui.engine", "ui.route", "ui.now", "ui.lang"
+];
+
+fail ⇐ (k, m, ln) { ⇒ number(MAGIC + k + "@@" + text(ln) + "@@" + m); };
+
+// ------------------------------------------------------------- value model --
+isNumV ⇐ (v) { k ⇐ kind(v); ⇒ k == "int" or k == "float"; };
+isIntV ⇐ (v) { ⇒ kind(v) == "int"; };
+isStrV ⇐ (v) { ⇒ kind(v) == "string"; };
+isBoolV ⇐ (v) { ⇒ kind(v) == "bool"; };
+isListV ⇐ (v) { ⇒ kind(v) == "list"; };
+// `kind` reports "function" for the interpreter's own function records (see the
+// `kind` branch of invoke), so it must NOT be used to decide whether a value is a
+// record: at level 2 that made isFnV/isBiV permanently false for the very records
+// they are supposed to recognise. Probe record-ness with a guarded `keys` instead.
+isRecV ⇐ (v) {
+  g ⇐ attempt(() { ⇒ len(keys(v)); });
+  ⇒ g.ok;
+};
+isFnV ⇐ (v) { ⇒ isRecV(v) and contains(keys(v), "fnk"); };
+isBiV ⇐ (v) { ⇒ isRecV(v) and contains(keys(v), "bik"); };
+
+truthy ⇐ (v) {
+  when (isBoolV(v)) { ⇒ v; }
+  when (v == ␀) { ⇒ ✗; }
+  when (isNumV(v)) { ⇒ v != 0; }
+  when (isStrV(v)) { ⇒ len(v) > 0; }
+  when (isListV(v)) { ⇒ len(v) > 0; }
+  when (isRecV(v)) { ⇒ len(keys(v)) > 0; }
+  ⇒ ✓;
+};
+
+// integer results outside the safe range behave as doubles (SPEC §0)
+fixNum ⇐ (r, a, b) {
+  when (isIntV(a) and isIntV(b)) {
+    when (r > MAXI or r < -MAXI) { ⇒ r * 1.0; }
+    ⇒ r;
+  }
+  ⇒ norm(r);
+};
+
+// ------------------------------------------------------------- arithmetic ---
+addv ⇐ (a, b, ln) {
+  when (isStrV(a) and isStrV(b)) { ⇒ a + b; }
+  when (isListV(a) and isListV(b)) { ⇒ a + b; }
+  when (not (isNumV(a) and isNumV(b))) {
+    ⇒ fail("type", "type-error: " + kind(a) + " + " + kind(b), ln);
+  }
+  ⇒ fixNum(a + b, a, b);
+};
+
+subv ⇐ (a, b, ln) {
+  when (not (isNumV(a) and isNumV(b))) {
+    ⇒ fail("type", "type-error: " + kind(a) + " - " + kind(b), ln);
+  }
+  ⇒ fixNum(a - b, a, b);
+};
+
+mulv ⇐ (a, b, ln) {
+  when (not (isNumV(a) and isNumV(b))) {
+    ⇒ fail("type", "type-error: " + kind(a) + " * " + kind(b), ln);
+  }
+  ⇒ fixNum(a * b, a, b);
+};
+
+divv ⇐ (a, b, ln) {
+  when (not (isNumV(a) and isNumV(b))) {
+    ⇒ fail("type", "type-error: " + kind(a) + " / " + kind(b), ln);
+  }
+  when (b == 0) { ⇒ fail("runtime", "divide-by-zero", ln); }
+  ⇒ norm(a / b);
+};
+
+// truncated remainder: the sign follows the dividend (like the reference).
+// NOTE: this file is itself written in Lumen, so the host `%` it runs on is
+// already the truncated kind — applying a floor-style correction on top would
+// double-correct (-7 % 3 would come out as -4 instead of -1).
+modv ⇐ (a, b, ln) {
+  when (not (isNumV(a) and isNumV(b))) {
+    ⇒ fail("type", "type-error: " + kind(a) + " % " + kind(b), ln);
+  }
+  when (b == 0) { ⇒ fail("runtime", "divide-by-zero", ln); }
+  ⇒ norm(a % b);
+};
+
+powv ⇐ (a, b, ln) {
+  when (not (isNumV(a) and isNumV(b))) {
+    ⇒ fail("type", "type-error: " + kind(a) + " ** " + kind(b), ln);
+  }
+  when (a == 0 and b < 0) { ⇒ fail("runtime", "divide-by-zero", ln); }
+  when (a < 0 and not isIntV(b)) { ⇒ fail("runtime", "math-domain", ln); }
+  g ⇐ capture(() { ⇒ norm(1.0 * (a ** b)); });
+  when (g.ok) { ⇒ g.value; }
+  ⇒ fail("runtime", "overflow", ln);
+};
+
+cmpv ⇐ (op, a, b, ln) {
+  ok ⇐ ✓;
+  when (not (isNumV(a) and isNumV(b))) {
+    when (not (isStrV(a) and isStrV(b))) { ok ⇚ ✗; }
+  }
+  when (not ok) { ⇒ fail("type", "type-error: cannot compare " + kind(a) + " with " + kind(b), ln); }
+  when (op == "<") { ⇒ a < b; }
+  when (op == "<=") { ⇒ a <= b; }
+  when (op == ">") { ⇒ a > b; }
+  ⇒ a >= b;
+};
+
+eqv ⇐ (a, b) {
+  when (isBoolV(a) or isBoolV(b)) { ⇒ isBoolV(a) and isBoolV(b) and a == b; }
+  when (a == ␀ or b == ␀) { ⇒ a == ␀ and b == ␀; }
+  when (isNumV(a) and isNumV(b)) { ⇒ a == b; }
+  when (isStrV(a) and isStrV(b)) { ⇒ a == b; }
+  when (isListV(a) and isListV(b)) {
+    when (len(a) != len(b)) { ⇒ ✗; }
+    ok ⇐ ✓; i ⇐ 0;
+    repeat (i < len(a)) {
+      when (not eqv(a[i], b[i])) { ok ⇚ ✗; }
+      i ⇚ i + 1;
+    }
+    ⇒ ok;
+  }
+  when (isRecV(a) and isRecV(b)) {
+    ka ⇐ keys(a); kb ⇐ keys(b);
+    when (len(ka) != len(kb)) { ⇒ ✗; }
+    ok ⇐ ✓; i ⇐ 0;
+    repeat (i < len(ka)) {
+      when (not contains(kb, ka[i])) { ok ⇚ ✗; }
+      or (not eqv(a[ka[i]], b[ka[i]])) { ok ⇚ ✗; }
+      i ⇚ i + 1;
+    }
+    ⇒ ok;
+  }
+  ⇒ ✗;
+};
+
+// --------------------------------------------------------------- text utils --
+txtV ⇐ (v) {
+  when (isFnV(v) or isBiV(v)) { ⇒ "<function>"; }
+  ⇒ text(v);
+};
+
+stripBom ⇐ (s) {
+  when (len(s) > 0 and slice(s, 0, 1) == "﻿") { ⇒ slice(s, 1, len(s)); }
+  ⇒ s;
+};
+
+normNL ⇐ (s) {
+  a ⇐ join(split(s, "\r\n"), "\n");
+  ⇒ join(split(a, "\r"), "\n");
+};
+
+// ================================================================== LEXER ===
+// ------------------------------------------------------------------ chars
+// This language has no chr() builtin, so \uXXXX is decoded with two code
+// point tables: U+0020..U+007E from ASCII_CHARS and U+00A0..U+00FF from
+// LATIN1_CHARS.  Anything outside those ranges falls back to the letter u
+// (documented as a known limitation in selfhost/README.md).
+
+// ---- 字符分类（依赖上面的码点表）----
+isDigit ⇐ (c) { ⇒ len(c) == 1 and contains("0123456789", c); };
+isAsciiAlpha ⇐ (c) { ⇒ len(c) == 1 and contains("abcdefghijklmnopqrstuvwxyz", lower(c)); };
+// The reference lexer treats EVERY non-ASCII code point as an identifier part
+// (ord(ch) >= 0x80), so `Ⓚ` is a name and not a stray character.  Symbol and
+// quote characters are excluded: in the reference those are matched BEFORE
+// identifiers, which is what keeps `⇐` an operator and `✓` a boolean literal.
+isSymCh ⇐ (c) { ⇒ len(c) == 1 and (contains(OP1, c) or contains(QUOTES, c) or c == "`"); };
+isNonAscii ⇐ (c) {
+  ⇒ len(c) == 1 and not contains(ASCII_CHARS, c) and not contains("\n\t\r\0", c)
+    and not isSymCh(c);
+};
+isIdentStart ⇐ (c) { ⇒ isAsciiAlpha(c) or c == "_" or isNonAscii(c); };
+isIdentCont ⇐ (c) { ⇒ isIdentStart(c) or isDigit(c); };
+isAlpha ⇐ (c) { ⇒ isIdentStart(c); };
+isAlnum ⇐ (c) { ⇒ isIdentCont(c); };
+
+// Turn a numeric literal's source text into a value.  `number()` refuses an
+// exponent that carries a sign (`1e-7`), and the reference lexer only goes
+// through the value anyway, so exponents are expanded to plain decimal first:
+// the decimal string denotes the same real number, hence the same double.
+numValue ⇐ (raw) {
+  when (not contains(lower(raw), "e")) { ⇒ number(raw); }
+  epos ⇐ 0;
+  i ⇐ 0;
+  repeat (i < len(raw)) {
+    when (raw[i] == "e" or raw[i] == "E") { epos ⇚ i; }
+    i ⇚ i + 1;
+  }
+  mant ⇐ slice(raw, 0, epos);
+  exp ⇐ number(slice(raw, epos + 1, len(raw)));
+  dot ⇐ -1;
+  i ⇚ 0;
+  repeat (i < len(mant)) {
+    when (mant[i] == ".") { dot ⇚ i; }
+    i ⇚ i + 1;
+  }
+  ipart ⇐ mant;
+  fpart ⇐ "";
+  when (dot >= 0) {
+    ipart ⇚ slice(mant, 0, dot);
+    fpart ⇚ slice(mant, dot + 1, len(mant));
+  }
+  digits ⇐ ipart + fpart;
+  pointpos ⇐ len(ipart) + exp;
+  when (pointpos <= 0) {
+    zeros ⇐ "";
+    k ⇐ 0;
+    repeat (k < 0 - pointpos) { zeros ⇚ zeros + "0"; k ⇚ k + 1; }
+    ⇒ number("0." + zeros + digits);
+  }
+  when (pointpos >= len(digits)) {
+    zeros ⇐ "";
+    k ⇐ 0;
+    repeat (k < pointpos - len(digits)) { zeros ⇚ zeros + "0"; k ⇚ k + 1; }
+    ⇒ number(digits + zeros);
+  }
+  ⇒ number(slice(digits, 0, pointpos) + "." + slice(digits, pointpos, len(digits)));
+};
+
+// A record key is any string except a bare number (SPEC §2): the reference
+// rejects `@{ "12": 1 }` with a `type` error, so the parser must too.
+keyOk ⇐ (key) {
+  when (len(key) == 0) { ⇒ ✗; }
+  s ⇐ key;
+  when (s[0] == "+" or s[0] == "-") { s ⇚ slice(s, 1, len(s)); }
+  when (s == "") { ⇒ ✓; }
+  only ⇐ ✓;
+  i ⇐ 0;
+  repeat (i < len(s)) {
+    when (not isDigit(s[i])) { only ⇚ ✗; }
+    i ⇚ i + 1;
+  }
+  ⇒ not only;
+};
+
+closeOf ⇐ (q) {
+  when (q == "⟪") { ⇒ "⟫"; }
+  when (q == "«") { ⇒ "»"; }
+  when (q == "⟨") { ⇒ "⟩"; }
+  ⇒ q;
+};
+
+
+
+hexDigit ⇐ (c) {
+  low ⇐ lower(c);
+  j ⇐ 0;
+  res ⇐ -1;
+  repeat (j < 16) {
+    when (slice("0123456789abcdef", j, j + 1) == low) { res ⇚ j; }
+    j ⇚ j + 1;
+  }
+  ⇒ res;
+};
+
+uniChr ⇐ (hex) {
+  cp ⇐ 0;
+  bad ⇐ ✗;
+  i ⇐ 0;
+  repeat (i < len(hex)) {
+    d ⇐ hexDigit(hex[i]);
+    when (d < 0) { bad ⇚ ✓; }
+    cp ⇚ cp * 16 + d;
+    i ⇚ i + 1;
+  }
+  when (bad) { ⇒ "u"; }
+  when (cp >= 32 and cp < 127) { ⇒ slice(ASCII_CHARS, cp - 32, cp - 31); }
+  when (cp >= 160 and cp < 256) { ⇒ slice(LATIN1_CHARS, cp - 160, cp - 159); }
+  ⇒ "u";
+};
+
+tokenize ⇐ (src0) {
+  cs ⇐ split(normNL(stripBom(src0)), "");
+  n ⇐ len(cs);
+  toks ⇐ [];
+  i ⇐ 0;
+  line ⇐ 1;
+  repeat (i < n) {
+    c ⇐ cs[i];
+    when (c == "\n") {
+      line ⇚ line + 1;
+      i ⇚ i + 1;
+    }
+    or (c == " " or c == "\t" or c == "\r") {
+      i ⇚ i + 1;
+    }
+    or (c == "#" or (c == "/" and i + 1 < n and cs[i + 1] == "/")) {
+      repeat (i < n and cs[i] != "\n") { i ⇚ i + 1; }
+    }
+    or (contains(QUOTES, c)) {
+      cl ⇐ closeOf(c);
+      i ⇚ i + 1;
+      buf ⇐ [];
+      fin ⇐ ✗;
+      repeat (not fin and i < n) {
+        d ⇐ cs[i];
+        when (d == "\\") {
+          i ⇚ i + 1;
+          when (i < n) {
+            e ⇐ cs[i];
+            when (e == "n") { buf ⇚ push(buf, "\n"); }
+            or (e == "t") { buf ⇚ push(buf, "\t"); }
+            or (e == "r") { buf ⇚ push(buf, "\r"); }
+            or (e == "0") { buf ⇚ push(buf, ""); }
+            or (e == "u") {
+              // \uXXXX -> one code point; the reference accepts exactly 4 hex digits
+              hex ⇐ slice(cs, i + 1, i + 5);
+              when (len(hex) == 4) {
+                buf ⇚ push(buf, uniChr(hex));
+                i ⇚ i + 4;
+              } or (true) { buf ⇚ push(buf, e); }
+            }
+            else { buf ⇚ push(buf, e); }
+            i ⇚ i + 1;
+          }
+        }
+        or (d == cl) { i ⇚ i + 1; fin ⇚ ✓; }
+        else {
+          when (d == "\n") { line ⇚ line + 1; }
+          buf ⇚ push(buf, d);
+          i ⇚ i + 1;
+        }
+      }
+      when (not fin) { ⇒ fail("lex", "unterminated string", line); }
+      toks ⇚ push(toks, @{ t: "str", v: join(buf, ""), line: line });
+    }
+    or (isDigit(c)) {
+      j ⇐ i;
+      repeat (j < n and isDigit(cs[j])) { j ⇚ j + 1; }
+      when (j + 1 < n and cs[j] == "." and isDigit(cs[j + 1])) {
+        j ⇚ j + 1;
+        repeat (j < n and isDigit(cs[j])) { j ⇚ j + 1; }
+      }
+      when (j < n and (cs[j] == "e" or cs[j] == "E")) {
+        k ⇐ j + 1;
+        when (k < n and (cs[k] == "+" or cs[k] == "-")) { k ⇚ k + 1; }
+        when (k < n and isDigit(cs[k])) {
+          j ⇚ k;
+          repeat (j < n and isDigit(cs[j])) { j ⇚ j + 1; }
+        }
+      }
+      raw ⇐ join(slice(cs, i, j), "");
+      toks ⇚ push(toks, @{ t: "num", v: numValue(raw), line: line });
+      i ⇚ j;
+    }
+    or (isAlpha(c) or c == "_") {
+      j ⇐ i;
+      repeat (j < n and isAlnum(cs[j])) { j ⇚ j + 1; }
+      toks ⇚ push(toks, @{ t: "name", v: join(slice(cs, i, j), ""), line: line });
+      i ⇚ j;
+    }
+    or (c == "`") {
+      j ⇐ i + 1;
+      repeat (j < n and cs[j] != "`") { j ⇚ j + 1; }
+      toks ⇚ push(toks, @{ t: "host", v: join(slice(cs, i + 1, j), ""), line: line });
+      i ⇚ j + 1;
+    }
+    else {
+      two ⇐ "";
+      when (i + 1 < n) { two ⇚ c + cs[i + 1]; }
+      when (contains(OP2, two)) {
+        kk ⇐ "op";
+        when (contains(OP2NAMES, two)) { kk ⇚ "name"; }
+        toks ⇚ push(toks, @{ t: kk, v: two, line: line });
+        i ⇚ i + 2;
+      }
+      or (contains(OP1, c)) {
+        toks ⇚ push(toks, @{ t: "op", v: c, line: line });
+        i ⇚ i + 1;
+      }
+      else { ⇒ fail("lex", "unexpected character: " + c, line); }
+    }
+  }
+  ⇒ push(toks, @{ t: "eof", v: "<eof>", line: line });
+};
+
+// ================================================================= PARSER ===
+// The parser is a group of mutually recursive functions; each one receives the
+// group record `P` as its first argument so that forward references work even
+// under a purely functional (immutable) environment.
+parser ⇐ () {
+  BIND_OPS ⇐ ["⇐", ":=", "gets", "bind", "is"];
+  REBIND_OPS ⇐ ["⇚", "reassign", "setv", "mut"];
+  PRINT_KW ⇐ ["beam", "show", "shine"];
+  IF_KW ⇐ ["when", "if", "whether", "?"];
+  ELIF_KW ⇐ ["or", "elif", "otherwise"];
+  ELSE_KW ⇐ ["else", "fallback", "::"];
+  WHILE_KW ⇐ ["repeat", "while", "◎"];
+  EACH_KW ⇐ ["each", "for", "every", "⟳"];
+  CONN_KW ⇐ ["of", "in", "across", "within"];
+  DEF_KW ⇐ ["define", "def", "fn", "λ"];
+  RET_KW ⇐ ["⇒", "give", "yield", "^"];
+  BREAK_KW ⇐ ["break", "leave", "cut", "⊘"];
+  CONT_KW ⇐ ["continue", "next", "again", "⊚"];
+  TRUE_KW ⇐ ["true", "on", "yes"];
+  FALSE_KW ⇐ ["false", "off", "no"];
+  NIL_KW ⇐ ["nil", "null", "none", "void"];
+  OR_KW ⇐ ["or", "||", "⊗"];
+  AND_KW ⇐ ["and", "&&", "⊕"];
+  NOT_KW ⇐ ["not", "!", "∼"];
+  CMP_KW ⇐ ["<", "<=", ">", ">=", "==", "!="];
+
+  tk ⇐ (s) { ⇒ s.toks[s.i]; };
+  adv ⇐ (s) { ⇒ @{ toks: s.toks, i: s.i + 1 }; };
+  tt ⇐ (s) { ⇒ tk(s).t; };
+  tvv ⇐ (s) { ⇒ tk(s).v; };
+  tl ⇐ (s) { ⇒ tk(s).line; };
+  isExact ⇐ (s, v) {
+    t ⇐ tk(s);
+    ⇒ (t.t == "name" or t.t == "op") and t.v == v;
+  };
+  isKw ⇐ (s, names) {
+    t ⇐ tk(s);
+    ⇒ (t.t == "name" or t.t == "op") and contains(names, t.v);
+  };
+  isType ⇐ (s, ty) { ⇒ tk(s).t == ty; };
+
+  canStartExpr ⇐ (s, ofs) {
+    t ⇐ s.toks[s.i + ofs];
+    when (t.t == "num" or t.t == "str" or t.t == "host") { ⇒ ✓; }
+    when (t.t == "name") {
+      ⇒ not contains(["or", "elif", "otherwise", "else", "fallback", "and"], t.v);
+    }
+    when (t.t != "op") { ⇒ ✗; }
+    when (contains(["(", "[", "@", "✓", "✗", "␀", "-", "!", "∼"], t.v)) { ⇒ ✓; }
+    ⇒ contains(BUILTIN_SYMS, t.v);
+  };
+
+  diamondPrint ⇐ (s) {
+    when (not isExact(s, "◇")) { ⇒ ✗; }
+    when (s.i + 1 >= len(s.toks)) { ⇒ ✗; }
+    nxt ⇐ s.toks[s.i + 1];
+    when (nxt.t == "eof") { ⇒ ✗; }
+    when (nxt.line != tk(s).line) { ⇒ ✗; }
+    ⇒ canStartExpr(s, 1);
+  };
+
+  skipTerms ⇐ (s) {
+    st ⇐ s;
+    go ⇐ ✓;
+    repeat (go) {
+      when (isExact(st, ";")) { st ⇚ adv(st); }
+      or (isExact(st, "◇") and not diamondPrint(st)) { st ⇚ adv(st); }
+      else { go ⇚ ✗; }
+    }
+    ⇒ st;
+  };
+
+  // Is the '(' at s.i+ofs the parameter list of a lambda / arrow definition?
+  // Exactly the reference engine's test: the matching ')' must be immediately
+  // followed by '{'.  Conditions never reach this test because `when`/`repeat`
+  // are parsed structurally by pcond, so there is nothing to disambiguate here
+  // — and being permissive matters, since parameters are ordinary names that
+  // may collide with keyword spellings (`fn`, `is`, `within`, …).
+  arrowAt ⇐ (s, ofs) {
+    when (s.i + ofs >= len(s.toks)) { ⇒ ✗; }
+    t ⇐ s.toks[s.i + ofs];
+    when (not (t.t == "op" and t.v == "(")) { ⇒ ✗; }
+    j ⇐ s.i + ofs;
+    d ⇐ 0;
+    n ⇐ len(s.toks);
+    res ⇐ ✗;
+    go ⇐ ✓;
+    repeat (j < n and go) {
+      w ⇐ s.toks[j];
+      when (w.t == "eof") { go ⇚ ✗; }
+      or (w.t == "op" and w.v == "(") { d ⇚ d + 1; }
+      or (w.t == "op" and w.v == ")") {
+        d ⇚ d - 1;
+        when (d == 0) {
+          go ⇚ ✗;
+          when (j + 1 < n and s.toks[j + 1].t == "op" and s.toks[j + 1].v == "{") { res ⇚ ✓; }
+        }
+      }
+      j ⇚ j + 1;
+    }
+    ⇒ res;
+  };
+
+  // -- statements ----------------------------------------------------------
+  // The reference parser demands a terminator (`;` / `◇`) or a clause boundary
+  // after every statement — except the block-shaped ones (if / while / each /
+  // def), whose closing brace may stand on its own.
+  isTerm ⇐ (P, s) {
+    t ⇐ P.tk(s);
+    ⇒ t.t == "op" and (t.v == ";" or t.v == "◇");
+  };
+
+  isClause ⇐ (P, s) {
+    t ⇐ P.tk(s);
+    when (t.t == "eof") { ⇒ ✓; }
+    when (t.t == "op" and t.v == "}") { ⇒ ✓; }
+    when (t.t == "name" and (contains(ELIF_KW, t.v) or contains(ELSE_KW, t.v))) { ⇒ ✓; }
+    when (t.t == "op" and t.v == "::") { ⇒ ✓; }
+    ⇒ ✗;
+  };
+
+  BLOCK_STMT ⇐ ["if", "while", "each", "def"];
+
+  pstmts ⇐ (P, s) {
+    out ⇐ [];
+    st ⇐ P.skipTerms(s);
+    go ⇐ ✓;
+    repeat (go) {
+      when (P.isType(st, "eof")) { go ⇚ ✗; }
+      or (P.isExact(st, "}")) { go ⇚ ✗; }
+      else {
+        r ⇐ P.pstmt(P, st);
+        out ⇚ push(out, r.n);
+        when (not (P.isTerm(P, r.s) or P.isClause(P, r.s))) {
+          when (not contains(BLOCK_STMT, r.n.k)) {
+            ⇒ fail("parse", "expected ; or ◇ after statement", P.tl(r.s));
+          }
+        }
+        st ⇚ P.skipTerms(r.s);
+      }
+    }
+    ⇒ @{ s: st, b: out };
+  };
+
+  pstmt ⇐ (P, s) {
+    t ⇐ P.tk(s);
+    line ⇐ t.line;
+    when (P.isExact(s, ";")) { ⇒ @{ s: P.adv(s), n: @{ k: "empty", line: line } }; }
+    when (P.isExact(s, "◇")) {
+      when (P.diamondPrint(s)) {
+        r ⇐ P.pexpr(P, P.adv(s));
+        ⇒ @{ s: r.s, n: @{ k: "print", e: r.n, line: line } };
+      }
+      ⇒ @{ s: P.adv(s), n: @{ k: "empty", line: line } };
+    }
+    when (t.t == "name") {
+      s1 ⇐ P.adv(s);
+      nxt ⇐ P.tk(s1);
+      when (contains(BIND_OPS, nxt.v) and (nxt.t == "op" or nxt.t == "name")) {
+        s2 ⇐ P.adv(s1);
+        when (P.arrowAt(s2, 0)) {
+          pr ⇐ P.pparams(P, s2);
+          br ⇐ P.pblock(P, pr.s);
+          ⇒ @{ s: br.s, n: @{ k: "def", name: t.v, params: pr.p, body: br.b, line: line } };
+        }
+        r ⇐ P.pexpr(P, s2);
+        ⇒ @{ s: r.s, n: @{ k: "bind", name: t.v, e: r.n, line: line } };
+      }
+      when (contains(REBIND_OPS, nxt.v) and (nxt.t == "op" or nxt.t == "name")) {
+        r ⇐ P.pexpr(P, P.adv(s1));
+        ⇒ @{ s: r.s, n: @{ k: "rebind", name: t.v, e: r.n, line: line } };
+      }
+      when (contains(DEF_KW, t.v)) {
+        nm ⇐ P.tk(s1);
+        when (nm.t == "name") {
+          s2 ⇐ P.adv(s1);
+          when (P.isExact(s2, "(")) {
+            pr ⇐ P.pparams(P, s2);
+            br ⇐ P.pblock(P, pr.s);
+            ⇒ @{ s: br.s, n: @{ k: "def", name: nm.v, params: pr.p, body: br.b, line: line } };
+          }
+          br ⇐ P.pblock(P, s2);
+          ⇒ @{ s: br.s, n: @{ k: "def", name: nm.v, params: [], body: br.b, line: line } };
+        }
+      }
+      when (contains(PRINT_KW, t.v)) {
+        r ⇐ P.pexpr(P, s1);
+        ⇒ @{ s: r.s, n: @{ k: "print", e: r.n, line: line } };
+      }
+      when (contains(IF_KW, t.v)) { ⇒ P.pif(P, s); }
+      when (contains(WHILE_KW, t.v)) { ⇒ P.pwhile(P, s); }
+      when (contains(EACH_KW, t.v)) { ⇒ P.peach(P, s); }
+      when (contains(RET_KW, t.v)) {
+        r ⇐ P.pexpr(P, s1);
+        ⇒ @{ s: r.s, n: @{ k: "ret", e: r.n, line: line } };
+      }
+      when (contains(BREAK_KW, t.v) and not P.isExact(s1, "(")) {
+        ⇒ @{ s: s1, n: @{ k: "break", line: line } };
+      }
+      when (contains(CONT_KW, t.v) and not P.isExact(s1, "(")) {
+        ⇒ @{ s: s1, n: @{ k: "cont", line: line } };
+      }
+    }
+    when (t.t == "op") {
+      when (contains(IF_KW, t.v)) { ⇒ P.pif(P, s); }
+      when (contains(WHILE_KW, t.v)) { ⇒ P.pwhile(P, s); }
+      when (contains(EACH_KW, t.v)) { ⇒ P.peach(P, s); }
+      when (contains(PRINT_KW, t.v)) {
+        r ⇐ P.pexpr(P, P.adv(s));
+        ⇒ @{ s: r.s, n: @{ k: "print", e: r.n, line: line } };
+      }
+      when (contains(RET_KW, t.v)) {
+        r ⇐ P.pexpr(P, P.adv(s));
+        ⇒ @{ s: r.s, n: @{ k: "ret", e: r.n, line: line } };
+      }
+      when (contains(BREAK_KW, t.v)) { ⇒ @{ s: P.adv(s), n: @{ k: "break", line: line } }; }
+      when (contains(CONT_KW, t.v)) { ⇒ @{ s: P.adv(s), n: @{ k: "cont", line: line } }; }
+      when (t.v == "λ") {
+        # prefix-style definition whose keyword is a symbol, not a word
+        s1 ⇐ P.adv(s);
+        nm ⇐ P.tk(s1);
+        when (nm.t == "name") {
+          s2 ⇐ P.adv(s1);
+          when (P.isExact(s2, "(")) {
+            pr ⇐ P.pparams(P, s2);
+            br ⇐ P.pblock(P, pr.s);
+            ⇒ @{ s: br.s, n: @{ k: "def", name: nm.v, params: pr.p, body: br.b, line: line } };
+          }
+          br ⇐ P.pblock(P, s2);
+          ⇒ @{ s: br.s, n: @{ k: "def", name: nm.v, params: [], body: br.b, line: line } };
+        }
+      }
+    }
+    r ⇐ P.pexpr(P, s);
+    ⇒ @{ s: r.s, n: @{ k: "expr", e: r.n, line: line } };
+  };
+
+  pblock ⇐ (P, s) {
+    when (not P.isExact(s, "{")) {
+      ⇒ fail("parse", "expected { but got " + text(P.tvv(s)), P.tl(s));
+    }
+    r ⇐ P.pstmts(P, P.adv(s));
+    when (not P.isExact(r.s, "}")) { ⇒ fail("parse", "expected }", P.tl(r.s)); }
+    ⇒ @{ s: P.adv(r.s), b: r.b };
+  };
+
+  pparams ⇐ (P, s) {
+    when (not P.isExact(s, "(")) { ⇒ fail("parse", "expected ( in parameter list", P.tl(s)); }
+    st ⇐ P.adv(s);
+    ps ⇐ [];
+    repeat (not P.isExact(st, ")") and not P.isType(st, "eof")) {
+      tk2 ⇐ P.tk(st);
+      when (tk2.t != "name") { ⇒ fail("parse", "expected parameter name", tk2.line); }
+      ps ⇚ push(ps, tk2.v);
+      st ⇚ P.adv(st);
+      when (P.isExact(st, ",")) { st ⇚ P.adv(st); }
+    }
+    when (not P.isExact(st, ")")) { ⇒ fail("parse", "expected ) in parameter list", P.tl(st)); }
+    ⇒ @{ s: P.adv(st), p: ps };
+  };
+
+  // A condition is ALWAYS written `( … ) { block }`, so the parentheses are
+  // syntax, not grouping: parse them explicitly.  Parsing the condition with
+  // the normal expression parser would make `(zero) { … }` look like the lambda
+  // `(params) { body }` and swallow the block as a function body.
+  pcond ⇐ (P, s) {
+    when (not P.isExact(s, "(")) {
+      ⇒ fail("parse", "expected ( before a condition", P.tl(s));
+    }
+    ri ⇐ P.pexpr(P, P.adv(s));
+    when (not P.isExact(ri.s, ")")) { ⇒ fail("parse", "expected ) after a condition", P.tl(ri.s)); }
+    ⇒ @{ s: P.adv(ri.s), n: ri.n };
+  };
+
+  pif ⇐ (P, s) {
+    r1 ⇐ P.pcond(P, P.adv(s));
+    b1 ⇐ P.pblock(P, r1.s);
+    brs ⇐ [@{ c: r1.n, b: b1.b }];
+    st ⇐ b1.s;
+    repeat (P.isKw(st, ELIF_KW)) {
+      rc ⇐ P.pcond(P, P.adv(st));
+      bb ⇐ P.pblock(P, rc.s);
+      brs ⇚ push(brs, @{ c: rc.n, b: bb.b });
+      st ⇚ bb.s;
+    }
+    els ⇐ ␀;
+    when (P.isKw(st, ELSE_KW)) {
+      eb ⇐ P.pblock(P, P.adv(st));
+      els ⇚ eb.b;
+      st ⇚ eb.s;
+    }
+    ⇒ @{ s: st, n: @{ k: "if", branches: brs, els: els } };
+  };
+
+  pwhile ⇐ (P, s) {
+    r1 ⇐ P.pcond(P, P.adv(s));
+    b1 ⇐ P.pblock(P, r1.s);
+    ⇒ @{ s: b1.s, n: @{ k: "while", c: r1.n, b: b1.b } };
+  };
+
+  peach ⇐ (P, s) {
+    vt ⇐ P.tk(P.adv(s));
+    when (vt.t != "name") { ⇒ fail("parse", "expected loop variable", vt.line); }
+    s2 ⇐ P.adv(P.adv(s));
+    when (not P.isKw(s2, CONN_KW)) {
+      ⇒ fail("parse", "expected loop connector but got " + text(P.tvv(s2)), P.tl(s2));
+    }
+    r1 ⇐ P.pexpr(P, P.adv(s2));
+    b1 ⇐ P.pblock(P, r1.s);
+    ⇒ @{ s: b1.s, n: @{ k: "each", name: vt.v, e: r1.n, b: b1.b } };
+  };
+
+  // -- expressions ---------------------------------------------------------
+  pexpr ⇐ (P, s) { ⇒ P.por(P, s); };
+
+  por ⇐ (P, s) {
+    r ⇐ P.pand(P, s);
+    st ⇐ @{ s: r.s, n: r.n };
+    repeat (P.isKw(st.s, OR_KW)) {
+      r2 ⇐ P.pand(P, P.adv(st.s));
+      st ⇚ @{ s: r2.s, n: @{ k: "or", a: st.n, b: r2.n } };
+    }
+    ⇒ st;
+  };
+
+  pand ⇐ (P, s) {
+    r ⇐ P.pcmp(P, s);
+    st ⇐ @{ s: r.s, n: r.n };
+    repeat (P.isKw(st.s, AND_KW)) {
+      r2 ⇐ P.pcmp(P, P.adv(st.s));
+      st ⇚ @{ s: r2.s, n: @{ k: "and", a: st.n, b: r2.n } };
+    }
+    ⇒ st;
+  };
+
+  pcmp ⇐ (P, s) {
+    r ⇐ P.padd(P, s);
+    st ⇐ @{ s: r.s, n: r.n };
+    repeat (P.isKw(st.s, CMP_KW)) {
+      op ⇐ P.tvv(st.s);
+      r2 ⇐ P.padd(P, P.adv(st.s));
+      st ⇚ @{ s: r2.s, n: @{ k: "bin", op: op, a: st.n, b: r2.n, line: P.tl(st.s) } };
+    }
+    ⇒ st;
+  };
+
+  padd ⇐ (P, s) {
+    r ⇐ P.pmul(P, s);
+    st ⇐ @{ s: r.s, n: r.n };
+    repeat (P.isExact(st.s, "+") or P.isExact(st.s, "-")) {
+      op ⇐ P.tvv(st.s);
+      r2 ⇐ P.pmul(P, P.adv(st.s));
+      st ⇚ @{ s: r2.s, n: @{ k: "bin", op: op, a: st.n, b: r2.n, line: P.tl(st.s) } };
+    }
+    ⇒ st;
+  };
+
+  pmul ⇐ (P, s) {
+    r ⇐ P.ppow(P, s);
+    st ⇐ @{ s: r.s, n: r.n };
+    repeat (P.isExact(st.s, "*") or P.isExact(st.s, "/") or P.isExact(st.s, "%")) {
+      op ⇐ P.tvv(st.s);
+      r2 ⇐ P.ppow(P, P.adv(st.s));
+      st ⇚ @{ s: r2.s, n: @{ k: "bin", op: op, a: st.n, b: r2.n, line: P.tl(st.s) } };
+    }
+    ⇒ st;
+  };
+
+  ppow ⇐ (P, s) {
+    r ⇐ P.pun(P, s);
+    when (P.isExact(r.s, "**")) {
+      r2 ⇐ P.ppow(P, P.adv(r.s));
+      ⇒ @{ s: r2.s, n: @{ k: "bin", op: "**", a: r.n, b: r2.n, line: P.tl(r.s) } };
+    }
+    ⇒ r;
+  };
+
+  pun ⇐ (P, s) {
+    t ⇐ P.tk(s);
+    when ((t.t == "name" or t.t == "op") and contains(NOT_KW, t.v)) {
+      r ⇐ P.pun(P, P.adv(s));
+      ⇒ @{ s: r.s, n: @{ k: "un", op: "not", a: r.n, line: t.line } };
+    }
+    when (t.t == "op" and t.v == "-") {
+      r ⇐ P.pun(P, P.adv(s));
+      ⇒ @{ s: r.s, n: @{ k: "un", op: "-", a: r.n, line: t.line } };
+    }
+    ⇒ P.ppost(P, s);
+  };
+
+  ppost ⇐ (P, s) {
+    r ⇐ P.pprim(P, s);
+    st ⇐ @{ s: r.s, n: r.n };
+    go ⇐ ✓;
+    repeat (go) {
+      when (P.isExact(st.s, ".")) {
+        nm ⇐ P.tk(P.adv(st.s));
+        st ⇚ @{ s: P.adv(P.adv(st.s)),
+                n: @{ k: "field", obj: st.n, name: nm.v, line: nm.line } };
+      }
+      or (P.isExact(st.s, "[")) {
+        ri ⇐ P.pexpr(P, P.adv(st.s));
+        when (not P.isExact(ri.s, "]")) { ⇒ fail("parse", "expected ]", P.tl(ri.s)); }
+        st ⇚ @{ s: P.adv(ri.s), n: @{ k: "idx", obj: st.n, index: ri.n } };
+      }
+      or (P.isExact(st.s, "(")) {
+        ar ⇐ P.pargs(P, st.s);
+        st ⇚ @{ s: ar.s, n: @{ k: "call", callee: st.n, args: ar.a, line: st.n.line } };
+      }
+      else { go ⇚ ✗; }
+    }
+    ⇒ st;
+  };
+
+  pargs ⇐ (P, s) {
+    when (not P.isExact(s, "(")) { ⇒ fail("parse", "expected (", P.tl(s)); }
+    st ⇐ P.adv(s);
+    args ⇐ [];
+    repeat (not P.isExact(st, ")") and not P.isType(st, "eof")) {
+      r ⇐ P.pexpr(P, st);
+      args ⇚ push(args, r.n);
+      st ⇚ r.s;
+      when (P.isExact(st, ",")) { st ⇚ P.adv(st); }
+    }
+    when (not P.isExact(st, ")")) { ⇒ fail("parse", "expected )", P.tl(st)); }
+    ⇒ @{ s: P.adv(st), a: args };
+  };
+
+  plist ⇐ (P, s) {
+    st ⇐ P.adv(s);
+    items ⇐ [];
+    repeat (not P.isExact(st, "]") and not P.isType(st, "eof")) {
+      r ⇐ P.pexpr(P, st);
+      items ⇚ push(items, r.n);
+      st ⇚ r.s;
+      when (P.isExact(st, ",")) { st ⇚ P.adv(st); }
+    }
+    when (not P.isExact(st, "]")) { ⇒ fail("parse", "expected ]", P.tl(st)); }
+    ⇒ @{ s: P.adv(st), n: @{ k: "list", items: items } };
+  };
+
+  precord ⇐ (P, s) {
+    s1 ⇐ P.adv(s);
+    when (not P.isExact(s1, "{")) { ⇒ fail("parse", "expected { after @", P.tl(s1)); }
+    st ⇐ P.adv(s1);
+    ents ⇐ [];
+    repeat (not P.isExact(st, "}") and not P.isType(st, "eof")) {
+      kt ⇐ P.tk(st);
+      when (not (kt.t == "name" or kt.t == "str")) {
+        ⇒ fail("parse", "expected record key but got " + text(kt.v), kt.line);
+      }
+      when (not keyOk(kt.v)) { ⇒ fail("type", "bad-record-key: " + kt.v, kt.line); }
+      st ⇚ P.adv(st);
+      when (not P.isExact(st, ":")) { ⇒ fail("parse", "expected : in record", P.tl(st)); }
+      rv ⇐ P.pexpr(P, P.adv(st));
+      ents ⇚ push(ents, @{ key: kt.v, e: rv.n });
+      st ⇚ rv.s;
+      when (P.isExact(st, ",")) { st ⇚ P.adv(st); }
+    }
+    when (not P.isExact(st, "}")) { ⇒ fail("parse", "expected } in record", P.tl(st)); }
+    ⇒ @{ s: P.adv(st), n: @{ k: "rec", ents: ents } };
+  };
+
+  pprim ⇐ (P, s) {
+    t ⇐ P.tk(s);
+    line ⇐ t.line;
+    when (t.t == "num") { ⇒ @{ s: P.adv(s), n: @{ k: "num", v: t.v, line: line } }; }
+    when (t.t == "str") { ⇒ @{ s: P.adv(s), n: @{ k: "str", v: t.v, line: line } }; }
+    when (t.t == "host") {
+      // `name`(args…) — a host call.  The parentheses are optional: a bare
+      // `name` is a zero-argument host call (the reference engine agrees).
+      s1 ⇐ P.adv(s);
+      when (P.isExact(s1, "(")) {
+        ar ⇐ P.pargs(P, s1);
+        ⇒ @{ s: ar.s, n: @{ k: "host", name: t.v, args: ar.a, line: line } };
+      }
+      ⇒ @{ s: s1, n: @{ k: "host", name: t.v, args: [], line: line } };
+    }
+    when (t.t == "name") {
+      when (contains(TRUE_KW, t.v)) { ⇒ @{ s: P.adv(s), n: @{ k: "bool", v: ✓, line: line } }; }
+      when (contains(FALSE_KW, t.v)) { ⇒ @{ s: P.adv(s), n: @{ k: "bool", v: ✗, line: line } }; }
+      when (contains(NIL_KW, t.v)) { ⇒ @{ s: P.adv(s), n: @{ k: "nil", line: line } }; }
+      ⇒ @{ s: P.adv(s), n: @{ k: "name", v: t.v, line: line } };
+    }
+    when (t.v == "(") {
+      when (P.arrowAt(s, 0)) {
+        pr ⇐ P.pparams(P, s);
+        br ⇐ P.pblock(P, pr.s);
+        ⇒ @{ s: br.s, n: @{ k: "lam", params: pr.p, body: br.b, line: line } };
+      }
+      ri ⇐ P.pexpr(P, P.adv(s));
+      when (not P.isExact(ri.s, ")")) { ⇒ fail("parse", "expected )", P.tl(ri.s)); }
+      ⇒ @{ s: P.adv(ri.s), n: ri.n };
+    }
+    when (t.v == "[") { ⇒ P.plist(P, s); }
+    when (t.v == "@") { ⇒ P.precord(P, s); }
+    when (t.v == "✓") { ⇒ @{ s: P.adv(s), n: @{ k: "bool", v: ✓, line: line } }; }
+    when (t.v == "✗") { ⇒ @{ s: P.adv(s), n: @{ k: "bool", v: ✗, line: line } }; }
+    when (t.v == "␀") { ⇒ @{ s: P.adv(s), n: @{ k: "nil", line: line } }; }
+    when (contains(BUILTIN_SYMS, t.v)) {
+      ⇒ @{ s: P.adv(s), n: @{ k: "name", v: t.v, line: line } };
+    }
+    ⇒ fail("parse", "unexpected token: " + text(t.v), line);
+  };
+
+  ⇒ @{
+    tk: tk, adv: adv, tt: tt, tvv: tvv, tl: tl,
+    isExact: isExact, isKw: isKw, isType: isType,
+    canStartExpr: canStartExpr, diamondPrint: diamondPrint, skipTerms: skipTerms,
+    arrowAt: arrowAt, isTerm: isTerm, isClause: isClause, BLOCK_STMT: BLOCK_STMT,
+    pstmts: pstmts, pstmt: pstmt, pblock: pblock, pparams: pparams,
+    pif: pif, pwhile: pwhile, peach: peach, pcond: pcond,
+    pexpr: pexpr, por: por, pand: pand, pcmp: pcmp, padd: padd,
+    pmul: pmul, ppow: ppow, pun: pun, ppost: ppost,
+    pargs: pargs, plist: plist, precord: precord, pprim: pprim
+  };
+};
+
+P ⇐ parser();
+
+parseProgram ⇐ (src) {
+  toks ⇐ tokenize(src);
+  st ⇐ @{ toks: toks, i: 0 };
+  r ⇐ P.pstmts(P, st);
+  when (not P.isType(r.s, "eof")) {
+    ⇒ fail("parse", "unexpected token: " + text(P.tvv(r.s)), P.tl(r.s));
+  }
+  ⇒ r.b;
+};
+
+// ================================================================ BUILTINS ==
+
+biCanon ⇐ (n) {
+  i ⇐ 0;
+  res ⇐ "";
+  repeat (i < len(BI_ALIASES)) {
+    when (res == "" and contains(BI_ALIASES[i], n)) { res ⇚ BI_ALIASES[i][0]; }
+    i ⇚ i + 1;
+  }
+  ⇒ res;
+};
+
+
+// ---------------------------------------------------------------- host names --
+// The host functions this interpreter can dispatch.  Lumen has no dynamic host
+// names, so `hostCall` is an explicit `when` chain and this list is what the
+// dispatcher can recognise — it is also what tells a bare `store.list(...)`
+// (the reference engine's second spelling of a host call) from a field call.
+
+// =============================================================== EVALUATOR ==
+evaluator ⇐ () {
+  newEnv ⇐ (E, up) { ⇒ @{ n: [], v: [], up: up }; };
+
+  frameIdx ⇐ (E, env, nm) {
+    i ⇐ len(env.n) - 1;
+    res ⇐ -1;
+    repeat (i >= 0 and res == -1) {
+      when (env.n[i] == nm) { res ⇚ i; }
+      i ⇚ i - 1;
+    }
+    ⇒ res;
+  };
+
+  setAt ⇐ (E, lst, i, vl) {
+    out ⇐ [];
+    j ⇐ 0;
+    repeat (j < len(lst)) {
+      when (j == i) { out ⇚ push(out, vl); } else { out ⇚ push(out, lst[j]); }
+      j ⇚ j + 1;
+    }
+    ⇒ out;
+  };
+
+  bindN ⇐ (E, env, nm, vl) {
+    i ⇐ E.frameIdx(E, env, nm);
+    when (i != -1) { ⇒ @{ n: env.n, v: E.setAt(E, env.v, i, vl), up: env.up }; }
+    ⇒ @{ n: push(env.n, nm), v: push(env.v, vl), up: env.up };
+  };
+
+  getVar ⇐ (E, env, nm) {
+    when (env == ␀) { ⇒ @{ found: ✗, v: ␀ }; }
+    i ⇐ E.frameIdx(E, env, nm);
+    when (i != -1) { ⇒ @{ found: ✓, v: env.v[i] }; }
+    ⇒ E.getVar(E, env.up, nm);
+  };
+
+  setVar ⇐ (E, env, nm, vl) {
+    i ⇐ E.frameIdx(E, env, nm);
+    when (i != -1) { ⇒ @{ n: env.n, v: E.setAt(E, env.v, i, vl), up: env.up }; }
+    when (env.up == ␀) { ⇒ fail("name", "undefined: " + nm, 0); }
+    ⇒ @{ n: env.n, v: env.v, up: E.setVar(E, env.up, nm, vl) };
+  };
+
+  iterOf ⇐ (E, v, ln) {
+    when (isListV(v)) { ⇒ v; }
+    when (isStrV(v)) { ⇒ split(v, ""); }
+    when (isRecV(v)) { ⇒ keys(v); }
+    ⇒ fail("type", "type-error: cannot iterate " + kind(v), ln);
+  };
+
+  // The reference engine's environments are mutable objects: a closure created
+  // at the top of a module still sees every name defined later, because lookups
+  // walk the *current* global frame at call time.  This interpreter threads
+  // immutable frames instead, so a closure would otherwise freeze its view of
+  // the module.  `rootEnv` finds the current global frame and `rebase` swaps it
+  // under a closure's captured chain, which restores the reference behaviour
+  // (forward references, mutually recursive modules, constants defined after
+  // the functions that use them).
+  rootEnv ⇐ (E, env) {
+    when (env == ␀) { ⇒ ␀; }
+    when (env.up == ␀) { ⇒ env; }
+    ⇒ E.rootEnv(E, env.up);
+  };
+
+  rebase ⇐ (E, env, g) {
+    when (env == ␀) { ⇒ g; }
+    when (env.up == ␀) { ⇒ g; }
+    ⇒ @{ n: env.n, v: env.v, up: E.rebase(E, env.up, g) };
+  };
+
+  typen ⇐ (E, v) {
+    when (isFnV(v) or isBiV(v)) { ⇒ "function"; }
+    ⇒ kind(v);
+  };
+
+  // `a.b.c` -> "a.b.c" ("" when the callee is not a plain dotted name).  The
+  // reference engine uses this to recognise the second spelling of a host call:
+  // `store.list("x")` means the same thing as `` `store.list`("x") ``.
+  flattenNm ⇐ (E, node) {
+    when (node.k == "name") { ⇒ node.v; }
+    when (node.k == "field") {
+      b ⇐ E.flattenNm(E, node.obj);
+      when (b == "") { ⇒ ""; }
+      ⇒ b + "." + node.name;
+    }
+    ⇒ "";
+  };
+
+  rootOf ⇐ (E, dotted) {
+    parts ⇐ split(dotted, ".");
+    ⇒ parts[0];
+  };
+
+  // is this dotted callee a host function reached through a bare name?
+  hostDotted ⇐ (E, env, dotted) {
+    when (not contains(KNOWN_HOSTS, dotted)) { ⇒ ✗; }
+    r ⇐ E.getVar(E, env, E.rootOf(E, dotted));
+    ⇒ not r.found;
+  };
+
+  // -- expressions (value + log) -------------------------------------------
+  ex ⇐ (E, env, log, node) {
+    k ⇐ node.k;
+    when (k == "num") { ⇒ @{ v: node.v, l: log }; }
+    when (k == "str") { ⇒ @{ v: node.v, l: log }; }
+    when (k == "bool") { ⇒ @{ v: node.v, l: log }; }
+    when (k == "nil") { ⇒ @{ v: ␀, l: log }; }
+    when (k == "name") {
+      lk ⇐ E.getVar(E, env, node.v);
+      when (lk.found) { ⇒ @{ v: lk.v, l: log }; }
+      cn ⇐ biCanon(node.v);
+      when (cn != "") { ⇒ @{ v: @{ bik: ✓, name: cn }, l: log }; }
+      ⇒ fail("name", "undefined: " + node.v, node.line);
+    }
+    when (k == "list") {
+      vals ⇐ [];
+      l2 ⇐ log;
+      i ⇐ 0;
+      repeat (i < len(node.items)) {
+        r ⇐ E.ex(E, env, l2, node.items[i]);
+        vals ⇚ push(vals, r.v);
+        l2 ⇚ r.l;
+        i ⇚ i + 1;
+      }
+      ⇒ @{ v: vals, l: l2 };
+    }
+    when (k == "rec") {
+      rec ⇐ @{};
+      l2 ⇐ log;
+      i ⇐ 0;
+      repeat (i < len(node.ents)) {
+        rv ⇐ E.ex(E, env, l2, node.ents[i].e);
+        rec ⇚ setfield(rec, node.ents[i].key, rv.v);
+        l2 ⇚ rv.l;
+        i ⇚ i + 1;
+      }
+      ⇒ @{ v: rec, l: l2 };
+    }
+    when (k == "lam") {
+      ⇒ @{ v: @{ fnk: ✓, name: "<lambda>", params: node.params, body: node.body, env: env }, l: log };
+    }
+    when (k == "field") {
+      r1 ⇐ E.ex(E, env, log, node.obj);
+      when (r1.v == ␀) { ⇒ @{ v: ␀, l: r1.l }; }
+      when (isRecV(r1.v)) {
+        when (contains(keys(r1.v), node.name)) { ⇒ @{ v: r1.v[node.name], l: r1.l }; }
+        ⇒ @{ v: ␀, l: r1.l };
+      }
+      ⇒ fail("type", "type-error: cannot read field " + node.name + " of " + kind(r1.v), node.line);
+    }
+    when (k == "idx") {
+      r1 ⇐ E.ex(E, env, log, node.obj);
+      r2 ⇐ E.ex(E, env, r1.l, node.index);
+      ⇒ @{ v: r1.v[r2.v], l: r2.l };
+    }
+    when (k == "call") {
+      // `store.list("x")` — the bare dotted spelling of a host call.  Only when
+      // the root name is not a local binding, exactly like the reference engine.
+      dotted ⇐ E.flattenNm(E, node.callee);
+      when (dotted != "" and contains(dotted, ".") and E.hostDotted(E, env, dotted)) {
+        vals ⇐ [];
+        l2 ⇐ log;
+        i ⇐ 0;
+        repeat (i < len(node.args)) {
+          ra ⇐ E.ex(E, env, l2, node.args[i]);
+          vals ⇚ push(vals, ra.v);
+          l2 ⇚ ra.l;
+          i ⇚ i + 1;
+        }
+        ⇒ E.hostCall(E, dotted, vals, l2, node.line);
+      }
+      r1 ⇐ E.ex(E, env, log, node.callee);
+      vals ⇐ [];
+      l2 ⇐ r1.l;
+      i ⇐ 0;
+      repeat (i < len(node.args)) {
+        ra ⇐ E.ex(E, env, l2, node.args[i]);
+        vals ⇚ push(vals, ra.v);
+        l2 ⇚ ra.l;
+        i ⇚ i + 1;
+      }
+      ⇒ E.apply(E, r1.v, vals, l2, node.line, env);
+    }
+    when (k == "host") {
+      vals ⇐ [];
+      l2 ⇐ log;
+      i ⇐ 0;
+      repeat (i < len(node.args)) {
+        ra ⇐ E.ex(E, env, l2, node.args[i]);
+        vals ⇚ push(vals, ra.v);
+        l2 ⇚ ra.l;
+        i ⇚ i + 1;
+      }
+      ⇒ E.hostCall(E, node.name, vals, l2, node.line);
+    }
+    when (k == "un") {
+      r ⇐ E.ex(E, env, log, node.a);
+      when (node.op == "not") { ⇒ @{ v: not truthy(r.v), l: r.l }; }
+      ⇒ @{ v: norm(-r.v), l: r.l };
+    }
+    when (k == "and") {
+      r1 ⇐ E.ex(E, env, log, node.a);
+      when (not truthy(r1.v)) { ⇒ @{ v: ✗, l: r1.l }; }
+      r2 ⇐ E.ex(E, env, r1.l, node.b);
+      ⇒ @{ v: truthy(r2.v), l: r2.l };
+    }
+    when (k == "or") {
+      r1 ⇐ E.ex(E, env, log, node.a);
+      when (truthy(r1.v)) { ⇒ @{ v: ✓, l: r1.l }; }
+      r2 ⇐ E.ex(E, env, r1.l, node.b);
+      ⇒ @{ v: truthy(r2.v), l: r2.l };
+    }
+    when (k == "bin") {
+      r1 ⇐ E.ex(E, env, log, node.a);
+      r2 ⇐ E.ex(E, env, r1.l, node.b);
+      op ⇐ node.op;
+      v ⇐ ␀;
+      when (op == "==") { v ⇚ eqv(r1.v, r2.v); }
+      or (op == "!=") { v ⇚ not eqv(r1.v, r2.v); }
+      or (op == "+") { v ⇚ addv(r1.v, r2.v, node.line); }
+      or (op == "-") { v ⇚ subv(r1.v, r2.v, node.line); }
+      or (op == "*") { v ⇚ mulv(r1.v, r2.v, node.line); }
+      or (op == "/") { v ⇚ divv(r1.v, r2.v, node.line); }
+      or (op == "%") { v ⇚ modv(r1.v, r2.v, node.line); }
+      or (op == "**") { v ⇚ powv(r1.v, r2.v, node.line); }
+      or (op == "<") { v ⇚ cmpv("<", r1.v, r2.v, node.line); }
+      or (op == "<=") { v ⇚ cmpv("<=", r1.v, r2.v, node.line); }
+      or (op == ">") { v ⇚ cmpv(">", r1.v, r2.v, node.line); }
+      or (op == ">=") { v ⇚ cmpv(">=", r1.v, r2.v, node.line); }
+      else { ⇒ fail("unsupported", "operator: " + op, node.line); }
+      ⇒ @{ v: v, l: r2.l };
+    }
+    ⇒ fail("unsupported", "expression: " + k, node.line);
+  };
+
+  // -- calls ----------------------------------------------------------------
+  invoke ⇐ (E, c, args, log, ln, fromEnv) {
+    when (c == "attempt") {
+      fnv ⇐ args[0];
+      g ⇐ capture(() { ⇒ E.apply(E, fnv, [], log, ln, fromEnv); });
+      when (g.ok) { ⇒ @{ v: @{ ok: ✓, value: g.value.v }, l: g.value.l }; }
+      e ⇐ E.errRec(E, g);
+      ⇒ @{ v: @{ ok: ✗, error: e.message, kind: e.kind }, l: log };
+    }
+    when (c == "kind") {
+      when (isFnV(args[0]) or isBiV(args[0])) { ⇒ @{ v: "function", l: log }; }
+      ⇒ @{ v: kind(args[0]), l: log };
+    }
+    when (c == "json") {
+      when (isFnV(args[0]) or isBiV(args[0])) { ⇒ @{ v: "null", l: log }; }
+      ⇒ @{ v: json(args[0]), l: log };
+    }
+    when (contains(keys(BI), c)) {
+      f ⇐ BI[c];
+      ⇒ @{ v: f(args), l: log };
+    }
+    ⇒ fail("unsupported", "builtin: " + c, ln);
+  };
+
+  // -- host bridge ----------------------------------------------------------
+  // `name`(args…) calls a function registered on the host that is running THIS
+  // interpreter.  Lumen has no dynamic host names, so the dispatch is an
+  // explicit `when` chain, arranged arity-first (0/1/2/3 arguments) so each
+  // spelling appears exactly once.  Anything else is a `host` error, never a
+  // crash; the outer engine raises the same errors the reference engine does.
+  hUnknown ⇐ (E, nm, ln) { ⇒ fail("host", "unknown-host: " + nm, ln); };
+
+  h0 ⇐ (E, nm, log, ln) {
+    when (nm == "clock.now") { ⇒ @{ v: `clock.now`(), l: log }; }
+    when (nm == "lang.names") { ⇒ @{ v: `lang.names`(), l: log }; }
+    when (nm == "moku.lie") { ⇒ @{ v: `moku.lie`(), l: log }; }
+    when (nm == "ku.biao") { ⇒ @{ v: `ku.biao`(), l: log }; }
+    when (nm == "ku.zheng") { ⇒ @{ v: `ku.zheng`(), l: log }; }
+    when (nm == "ku.beifen") { ⇒ @{ v: `ku.beifen`(), l: log }; }
+    when (nm == "shike.xianzai") { ⇒ @{ v: `shike.xianzai`(), l: log }; }
+    when (nm == "shike.jintian") { ⇒ @{ v: `shike.jintian`(), l: log }; }
+    when (nm == "shike.bendi") { ⇒ @{ v: `shike.bendi`(), l: log }; }
+    when (nm == "ui.engine") { ⇒ @{ v: `ui.engine`(), l: log }; }
+    when (nm == "ui.route") { ⇒ @{ v: `ui.route`(), l: log }; }
+    when (nm == "ui.now") { ⇒ @{ v: `ui.now`(), l: log }; }
+    when (nm == "ui.lang") { ⇒ @{ v: `ui.lang`(), l: log }; }
+    ⇒ E.hUnknown(E, nm, ln);
+  };
+
+  h1 ⇐ (E, nm, args, log, ln) {
+    when (nm == "store.list") { ⇒ @{ v: `store.list`(args[0]), l: log }; }
+    when (nm == "store.count") { ⇒ @{ v: `store.count`(args[0]), l: log }; }
+    when (nm == "store.clear") { ⇒ @{ v: `store.clear`(args[0]), l: log }; }
+    when (nm == "lib.emit") { ⇒ @{ v: `lib.emit`(args[0]), l: log }; }
+    when (nm == "lang.eval") { ⇒ @{ v: `lang.eval`(args[0]), l: log }; }
+    when (nm == "ku.lie") { ⇒ @{ v: `ku.lie`(args[0]), l: log }; }
+    when (nm == "ku.shu") { ⇒ @{ v: `ku.shu`(args[0]), l: log }; }
+    when (nm == "ku.qing") { ⇒ @{ v: `ku.qing`(args[0]), l: log }; }
+    when (nm == "ku.huifu") { ⇒ @{ v: `ku.huifu`(args[0]), l: log }; }
+    when (nm == "rizhi.shuo") { ⇒ @{ v: `rizhi.shuo`(args[0]), l: log }; }
+    when (nm == "rizhi.fa") { ⇒ @{ v: `rizhi.fa`(args[0]), l: log }; }
+    ⇒ E.hUnknown(E, nm, ln);
+  };
+
+  h2 ⇐ (E, nm, args, log, ln) {
+    when (nm == "store.get") { ⇒ @{ v: `store.get`(args[0], args[1]), l: log }; }
+    when (nm == "store.put") { ⇒ @{ v: `store.put`(args[0], args[1]), l: log }; }
+    when (nm == "store.remove") { ⇒ @{ v: `store.remove`(args[0], args[1]), l: log }; }
+    when (nm == "ku.qu") { ⇒ @{ v: `ku.qu`(args[0], args[1]), l: log }; }
+    when (nm == "ku.cun") { ⇒ @{ v: `ku.cun`(args[0], args[1]), l: log }; }
+    when (nm == "ku.shan") { ⇒ @{ v: `ku.shan`(args[0], args[1]), l: log }; }
+    ⇒ E.hUnknown(E, nm, ln);
+  };
+
+  h3 ⇐ (E, nm, args, log, ln) {
+    when (nm == "store.patch") { ⇒ @{ v: `store.patch`(args[0], args[1], args[2]), l: log }; }
+    when (nm == "lang.run") { ⇒ @{ v: `lang.run`(args[0], args[1], args[2]), l: log }; }
+    when (nm == "moku.diao") { ⇒ @{ v: `moku.diao`(args[0], args[1], args[2]), l: log }; }
+    when (nm == "ku.gai") { ⇒ @{ v: `ku.gai`(args[0], args[1], args[2]), l: log }; }
+    ⇒ E.hUnknown(E, nm, ln);
+  };
+
+  KNOWN_HOST ⇐ KNOWN_HOSTS;
+
+  hostCall ⇐ (E, nm, args, log, ln) {
+    i ⇐ 0;
+    repeat (i < len(args)) {
+      when (isFnV(args[i]) or isBiV(args[i])) {
+        ⇒ fail("host", "host: function argument not allowed", ln);
+      }
+      i ⇚ i + 1;
+    }
+    // `lib.say` is the one host function whose output belongs to the program
+    // log: the reference engine routes it through `out`, exactly like `beam`,
+    // so the log takes the place of `out` here (see selfhost/README.md).
+    when (nm == "lib.say") {
+      when (len(args) != 1) { ⇒ fail("host", "host-error: lib.say: bad-arity", ln); }
+      ⇒ @{ v: ␀, l: push(log, txtV(args[0])) };
+    }
+    n ⇐ len(args);
+    when (n == 0) { ⇒ E.h0(E, nm, log, ln); }
+    when (n == 1) { ⇒ E.h1(E, nm, args, log, ln); }
+    when (n == 2) { ⇒ E.h2(E, nm, args, log, ln); }
+    when (n == 3) { ⇒ E.h3(E, nm, args, log, ln); }
+    when (contains(KNOWN_HOST, nm)) {
+      ⇒ fail("host", "host-error: " + nm + ": bad-arity", ln);
+    }
+    ⇒ E.hUnknown(E, nm, ln);
+  };
+
+  apply ⇐ (E, callee, args, log, ln, fromEnv) {
+    when (isFnV(callee)) {
+      when (len(args) != len(callee.params)) {
+        ⇒ fail("type", "arity: " + callee.name + " expects " + text(len(callee.params)) +
+                " arguments, got " + text(len(args)), ln);
+      }
+      // The reference engine resolves names at CALL time against mutable
+      // environments, so a module-level function sees everything the module has
+      // defined by then.  Our frames are immutable, so a function would only see
+      // the module as it stood when the definition ran.  Re-rooting the closure
+      // on the caller's global frame restores the reference behaviour (forward
+      // references, mutually recursive modules, constants declared later).
+      ce ⇐ callee.env;
+      g ⇐ E.rootEnv(E, fromEnv);
+      when (g != ␀) { ce ⇚ E.rebase(E, ce, g); }
+      fr ⇐ E.newEnv(E, ce);
+      when (callee.name != "<lambda>") { fr ⇚ E.bindN(E, fr, callee.name, callee); }
+      i ⇐ 0;
+      repeat (i < len(args)) {
+        fr ⇚ E.bindN(E, fr, callee.params[i], args[i]);
+        i ⇚ i + 1;
+      }
+      r ⇐ E.exBlock(E, fr, log, callee.body);
+      when (r.sig == "break") { ⇒ fail("runtime", "break outside loop", ln); }
+      when (r.sig == "cont") { ⇒ fail("runtime", "continue outside loop", ln); }
+      ⇒ @{ v: r.v, l: r.l };
+    }
+    when (isBiV(callee)) { ⇒ E.invoke(E, callee.name, args, log, ln, fromEnv); }
+    ⇒ fail("type", "type-error: not-callable: " + E.typen(E, callee), ln);
+  };
+
+  // -- statements (env + log + value + control signal) ----------------------
+  exBlock ⇐ (E, env, log, stmts) {
+    cur ⇐ env;
+    l2 ⇐ log;
+    v ⇐ ␀;
+    sig ⇐ "none";
+    i ⇐ 0;
+    repeat (i < len(stmts) and sig == "none") {
+      r ⇐ E.stmt(E, cur, l2, stmts[i]);
+      cur ⇚ r.e;
+      l2 ⇚ r.l;
+      v ⇚ r.v;
+      sig ⇚ r.sig;
+      i ⇚ i + 1;
+    }
+    ⇒ @{ e: cur, l: l2, v: v, sig: sig };
+  };
+
+  stmt ⇐ (E, env, log, st) {
+    k ⇐ st.k;
+    ln ⇐ st.line;
+    when (k == "empty") { ⇒ @{ e: env, l: log, v: ␀, sig: "none" }; }
+    when (k == "bind") {
+      r ⇐ E.ex(E, env, log, st.e);
+      ⇒ @{ e: E.bindN(E, env, st.name, r.v), l: r.l, v: r.v, sig: "none" };
+    }
+    when (k == "rebind") {
+      r ⇐ E.ex(E, env, log, st.e);
+      ⇒ @{ e: E.setVar(E, env, st.name, r.v), l: r.l, v: r.v, sig: "none" };
+    }
+    when (k == "print") {
+      r ⇐ E.ex(E, env, log, st.e);
+      ⇒ @{ e: env, l: push(r.l, txtV(r.v)), v: ␀, sig: "none" };
+    }
+    when (k == "expr") {
+      r ⇐ E.ex(E, env, log, st.e);
+      ⇒ @{ e: env, l: r.l, v: r.v, sig: "none" };
+    }
+    when (k == "def") {
+      fv ⇐ @{ fnk: ✓, name: st.name, params: st.params, body: st.body, env: env };
+      ⇒ @{ e: E.bindN(E, env, st.name, fv), l: log, v: fv, sig: "none" };
+    }
+    when (k == "ret") {
+      r ⇐ E.ex(E, env, log, st.e);
+      ⇒ @{ e: env, l: r.l, v: r.v, sig: "ret" };
+    }
+    when (k == "break") { ⇒ @{ e: env, l: log, v: ␀, sig: "break" }; }
+    when (k == "cont") { ⇒ @{ e: env, l: log, v: ␀, sig: "cont" }; }
+    when (k == "if") {
+      out ⇐ @{ e: env, l: log, v: ␀, sig: "none" };
+      taken ⇐ ✗;
+      i ⇐ 0;
+      repeat (i < len(st.branches) and not taken) {
+        br ⇐ st.branches[i];
+        rc ⇐ E.ex(E, env, out.l, br.c);
+        out ⇚ @{ e: env, l: rc.l, v: ␀, sig: "none" };
+        when (truthy(rc.v)) {
+          taken ⇚ ✓;
+          rb ⇐ E.exBlock(E, E.newEnv(E, env), out.l, br.b);
+          out ⇚ @{ e: rb.e.up, l: rb.l, v: rb.v, sig: rb.sig };
+        }
+        i ⇚ i + 1;
+      }
+      when (not taken and st.els != ␀) {
+        rb ⇐ E.exBlock(E, E.newEnv(E, env), out.l, st.els);
+        out ⇚ @{ e: rb.e.up, l: rb.l, v: rb.v, sig: rb.sig };
+      }
+      ⇒ out;
+    }
+    when (k == "while") {
+      cur ⇐ env;
+      l2 ⇐ log;
+      sig ⇐ "none";
+      rv ⇐ ␀;
+      go ⇐ ✓;
+      repeat (go) {
+        rc ⇐ E.ex(E, cur, l2, st.c);
+        l2 ⇚ rc.l;
+        when (not truthy(rc.v)) { go ⇚ ✗; }
+        else {
+          rb ⇐ E.exBlock(E, E.newEnv(E, cur), l2, st.b);
+          l2 ⇚ rb.l;
+          cur ⇚ rb.e.up;
+          when (rb.sig == "break") { go ⇚ ✗; }
+          or (rb.sig == "cont") { }
+          // a `⇒` inside the body leaves the whole loop, carrying its value
+          or (rb.sig != "none") { sig ⇚ rb.sig; rv ⇚ rb.v; go ⇚ ✗; }
+        }
+      }
+      ⇒ @{ e: cur, l: l2, v: rv, sig: sig };
+    }
+    when (k == "each") {
+      itv ⇐ E.ex(E, env, log, st.e);
+      seq ⇐ E.iterOf(E, itv.v, ln);
+      cur ⇐ env;
+      l2 ⇐ itv.l;
+      sig ⇐ "none";
+      rv ⇐ ␀;
+      i ⇐ 0;
+      repeat (i < len(seq) and sig == "none") {
+        fr ⇐ E.bindN(E, E.newEnv(E, cur), st.name, seq[i]);
+        rb ⇐ E.exBlock(E, fr, l2, st.b);
+        l2 ⇚ rb.l;
+        cur ⇚ rb.e.up;
+        when (rb.sig == "break") { i ⇚ len(seq); }
+        or (rb.sig == "cont") { i ⇚ i + 1; }
+        // a `⇒` inside the body leaves the whole loop, carrying its value
+        or (rb.sig != "none") { sig ⇚ rb.sig; rv ⇚ rb.v; }
+        else { i ⇚ i + 1; }
+      }
+      ⇒ @{ e: cur, l: l2, v: rv, sig: sig };
+    }
+    ⇒ fail("unsupported", "statement: " + k, ln);
+  };
+
+  // -- error decoding -------------------------------------------------------
+  errRec ⇐ (E, g) {
+    msg ⇐ text(g.error);
+    pre ⇐ "not-a-number: " + MAGIC;
+    when (len(msg) >= len(pre) and slice(msg, 0, len(pre)) == pre) {
+      rest ⇐ slice(msg, len(pre), len(msg));
+      parts ⇐ split(rest, "@@");
+      ln ⇐ 0;
+      when (len(parts) > 1) { ln ⇚ number(parts[1]); }
+      ⇒ @{ ok: ✗, kind: parts[0], message: join(slice(parts, 2, len(parts)), "@@"), line: ln };
+    }
+    ⇒ @{ ok: ✗, kind: text(g.kind), message: msg, line: 1 };
+  };
+
+  ⇒ @{
+    newEnv: newEnv, frameIdx: frameIdx, setAt: setAt, bindN: bindN,
+    getVar: getVar, setVar: setVar, iterOf: iterOf, typen: typen,
+    rootEnv: rootEnv, rebase: rebase,
+    flattenNm: flattenNm, rootOf: rootOf, hostDotted: hostDotted,
+    ex: ex, invoke: invoke, apply: apply, exBlock: exBlock, stmt: stmt,
+    h0: h0, h1: h1, h2: h2, h3: h3, hUnknown: hUnknown, hostCall: hostCall,
+    errRec: errRec
+  };
+};
+
+E ⇐ evaluator();
+
+// ================================================================== DRIVER ==
+runProgram ⇐ (src) {
+  stmts ⇐ parseProgram(src);
+  env ⇐ E.newEnv(E, ␀);
+  log ⇐ [];
+  lr ⇐ @{ has: ✗, v: ␀ };
+  le ⇐ @{ has: ✗, v: ␀ };
+  each st of stmts {
+    r ⇐ E.stmt(E, env, log, st);
+    env ⇚ r.e;
+    log ⇚ r.l;
+    when (r.sig == "ret") { lr ⇚ @{ has: ✓, v: r.v }; }
+    or (r.sig == "break") { ⇒ fail("runtime", "break outside loop", st.line); }
+    or (r.sig == "cont") { ⇒ fail("runtime", "continue outside loop", st.line); }
+    when (st.k == "expr") { le ⇚ @{ has: ✓, v: r.v }; }
+  }
+  v ⇐ ␀;
+  when (lr.has) { v ⇚ lr.v; } or (le.has) { v ⇚ le.v; }
+  ⇒ @{ env: env, log: log, value: v };
+};
+
+sh_version ⇐ () { ⇒ "selfhost-1"; };
+
+// The reference engine converts a module result to plain JSON before handing it
+// out, so a function never escapes as a value: it becomes void (┴ inside a list
+// or record too).  Mirror that at the interface boundary.
+saneV ⇐ (v) {
+  when (isFnV(v) or isBiV(v)) { ⇒ ␀; }
+  k ⇐ kind(v);
+  when (k == "list") {
+    out ⇐ [];
+    i ⇐ 0;
+    repeat (i < len(v)) {
+      out ⇚ push(out, saneV(v[i]));
+      i ⇚ i + 1;
+    }
+    ⇒ out;
+  }
+  when (k == "record") {
+    out ⇐ @{};
+    ks ⇐ keys(v);
+    i ⇐ 0;
+    repeat (i < len(ks)) {
+      out ⇚ setfield(out, ks[i], saneV(v[ks[i]]));
+      i ⇚ i + 1;
+    }
+    ⇒ out;
+  }
+  ⇒ v;
+};
+
+sh_eval ⇐ (src) {
+  g ⇐ capture(() { ⇒ runProgram(src); });
+  when (g.ok) { ⇒ @{ ok: ✓, value: saneV(g.value.value), log: g.value.log }; }
+  ⇒ E.errRec(E, g);
+};
+
+sh_run ⇐ (src, fname, args) {
+  av ⇐ args;
+  when (kind(av) != "list") { av ⇚ []; }
+  g ⇐ capture(() {
+    r ⇐ runProgram(src);
+    lk ⇐ E.getVar(E, r.env, fname);
+    when (not lk.found) { ⇒ fail("name", "undefined: " + text(fname), 0); }
+    cr ⇐ E.apply(E, lk.v, av, r.log, 0, r.env);
+    ⇒ @{ value: cr.v, log: cr.l };
+  });
+  when (g.ok) { ⇒ @{ ok: ✓, value: saneV(g.value.value), log: g.value.log }; }
+  ⇒ E.errRec(E, g);
+};

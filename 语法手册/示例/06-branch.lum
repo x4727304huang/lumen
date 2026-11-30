@@ -1,0 +1,6 @@
+n ⇐ 7;
+when (n > 10) {
+  ⇒ "big";
+} else {
+  ⇒ "small";
+}
